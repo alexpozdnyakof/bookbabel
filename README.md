@@ -21,6 +21,10 @@ for about $40 in API credits.
 - **Two-pass cost tuning**: run prose with `--reasoning-effort low`, then a
   second pass over code-heavy segments with `medium` (`--min-backticks 1
   --overwrite`).
+- **Generated, reviewable glossaries**: `bookbabel glossary` extracts domain
+  terms from your book with the LLM and writes per-language TOML files you
+  review before translating. The tool is domain-agnostic — works for a book
+  on Ethereum, mesh networks, or ESP32 alike.
 - **Idempotent, resumable**: state lives in the `.po` file. Crash-safe,
   re-runnable, and interchangeable with other gettext tools.
 
@@ -40,18 +44,49 @@ export OPENAI_API_KEY=sk-...
 MDBOOK_OUTPUT='{"xgettext": {"pot-file": "messages.pot"}}' mdbook build -d po
 msginit -i po/messages.pot -o po/zh.po -l zh
 
-# 2. translate (prose, cheap)
-bookbabel --po po/zh.po --lang Chinese --model grok-4.6 \
+# 2. generate a glossary for your book (then REVIEW the TOML files!)
+bookbabel glossary --pot po/messages.pot \
+    --langs zh:Chinese --out glossaries \
+    --book-title "My Book Title" --model grok-4.6 \
+    --base-url https://api.x.ai/v1 --reasoning-effort low --freq-hint
+
+# 3. translate (prose, cheap)
+bookbabel translate --po po/zh.po --lang Chinese \
+    --glossary glossaries/glossary.zh.toml \
+    --book-title "My Book Title" --model grok-4.6 \
     --base-url https://api.x.ai/v1 --reasoning-effort low --cache-pad
 
-# 3. second pass over code-heavy segments (better quality)
-bookbabel --po po/zh.po --lang Chinese --model grok-4.6 \
+# 4. second pass over code-heavy segments (better quality)
+bookbabel translate --po po/zh.po --lang Chinese \
+    --glossary glossaries/glossary.zh.toml \
+    --book-title "My Book Title" --model grok-4.6 \
     --base-url https://api.x.ai/v1 --reasoning-effort medium \
     --min-backticks 1 --overwrite --cache-pad
 
-# 4. build the translated book
+# 5. build the translated book
 MDBOOK_BOOK__LANGUAGE=zh mdbook build -d book/zh
 ```
+
+## Glossary generation
+
+`bookbabel glossary` runs a three-stage pipeline over the POT file:
+
+1. **(optional, `--freq-hint`)** deterministic n-gram frequency count over
+   prose (code spans, URLs and placeholders stripped first) — injected into
+   the extraction prompt as recall hints.
+2. **Chunked LLM extraction**: the catalog is split into ~40K-char chunks,
+   each one yields candidate terms; candidates are deduped and a merge call
+   picks the 30–60 terms a translator must render consistently.
+3. **Per-language translation** of the term list, one request per language.
+
+Output: `glossaries/glossary.<code>.toml` — a flat TOML map with a header
+comment. **Review the files before translating**: LLM-generated terminology
+needs a human pass (the model may pick odd renderings for terms your
+community translates differently).
+
+Glossaries live in *your book's repository*, versioned alongside the
+translations. Example files for the Ethereum domain:
+[`examples/`](examples).
 
 ## Providers
 
@@ -70,7 +105,7 @@ Environment variables: `OPENAI_API_KEY` (required), `OPENAI_BASE_URL`,
 ## Cost control
 
 ```sh
-bookbabel --po po/zh.po --lang Chinese --estimate
+bookbabel translate --po po/zh.po --lang Chinese --estimate
 # Segments: 4656
 # Input:  ~315565 tokens
 # Output: ~303206 tokens
@@ -81,26 +116,32 @@ bookbabel --po po/zh.po --lang Chinese --estimate
 ## Options
 
 ```
---po <FILE>               PO file to translate (modified in place)
---lang <NAME>             target language, e.g. "Chinese"
---model <NAME>            [default: gpt-4o-mini, or $MODEL]
---base-url <URL>          [default: https://api.openai.com/v1, or $OPENAI_BASE_URL]
---include-fuzzy           also translate fuzzy segments
---overwrite               re-translate already-translated segments
---min-backticks <N>       only segments with >=N pairs of backticks
---reasoning-effort <E>    low | medium | high (xAI-style APIs)
---batch-size <N>          segments per request [default: 32]
---cache-pad               append stable style guide for prompt caching
---estimate                estimate cost without API calls
---input-price / --output-price   $ per 1M tokens, for --estimate
---limit <N>               max segments this run
+bookbabel translate
+  --po <FILE>               PO file to translate (modified in place)
+  --lang <NAME>             target language, e.g. "Chinese"
+  --glossary <FILE>         TOML glossary: "english term" = "translation"
+  --book-title <TITLE>      book title for the system prompt
+  --include-fuzzy           also translate fuzzy segments
+  --overwrite               re-translate already-translated segments
+  --min-backticks <N>       only segments with >=N pairs of backticks
+  --batch-size <N>          segments per request [default: 32]
+  --cache-pad               append stable style guide for prompt caching
+  --estimate                estimate cost without API calls
+  --input-price / --output-price   $ per 1M tokens, for --estimate
+  --limit <N>               max segments this run
+
+bookbabel glossary
+  --pot <FILE>              POT/PO file to extract terms from
+  --langs <LIST>            code:Name pairs, e.g. "ru:Russian,ja:Japanese"
+  --out <DIR>               output directory [default: glossaries]
+  --book-title <TITLE>      book title for prompts
+  --freq-hint               add n-gram frequency hints to extraction
+
+common
+  --model <NAME>            [default: gpt-4o-mini, or $MODEL]
+  --base-url <URL>          [default: https://api.openai.com/v1, or $OPENAI_BASE_URL]
+  --reasoning-effort <E>    low | medium | high (xAI-style APIs)
 ```
-
-## Terminology glossaries
-
-Built-in per-language term lists (Russian, Japanese, Korean, Indonesian,
-Thai, Chinese) keep translations consistent. Pass `--lang English` or any
-unsupported language and translation proceeds glossary-free.
 
 ## License
 
