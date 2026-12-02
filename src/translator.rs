@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub const BATCH_SIZE: usize = 32;
 
-const SYSTEM_TEMPLATE: &str = r#"You are a professional technical translator translating "Mastering Ethereum, 2nd Edition" (O'Reilly) into {lang}.
+const SYSTEM_TEMPLATE: &str = r#"You are a professional technical translator translating {book} into {lang}.
 
 Rules:
 1. Translate the segment to {lang}. Preserve Markdown formatting exactly (links, code spans, bold, italics, lists).
@@ -54,10 +54,16 @@ const CACHE_PAD: &str = r#"
   translate them the same way every time.
 "#;
 
-pub fn build_system_prompt(lang: &str, glossary_lines: &str, cache_pad: bool) -> String {
+pub fn build_system_prompt(book: &str, lang: &str, glossary_lines: &str, cache_pad: bool) -> String {
+    let glossary_section = if glossary_lines.is_empty() {
+        "   (no glossary provided — use the most established terminology)".to_string()
+    } else {
+        glossary_lines.to_string()
+    };
     let mut system = SYSTEM_TEMPLATE
+        .replace("{book}", book)
         .replace("{lang}", lang)
-        .replace("{glossary}", glossary_lines);
+        .replace("{glossary}", &glossary_section);
     if cache_pad {
         system.push_str(CACHE_PAD);
     }
@@ -104,23 +110,8 @@ impl Client {
         }
     }
 
-    /// Translate one batch of segments. Returns (id -> translation, total tokens).
-    pub fn translate_batch(
-        &self,
-        system: &str,
-        segments: &[&str],
-        lang_name: &str,
-    ) -> Result<(std::collections::HashMap<usize, String>, usize), String> {
-        let items = segments
-            .iter()
-            .enumerate()
-            .map(|(i, s)| format!("<seg id={i}>{s}</seg>"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let user = format!(
-            "Translate each <seg> to {lang_name}. Output format: one <seg id=N>translation</seg> per line.\n\n{items}"
-        );
-
+    /// One chat-completion round-trip. Returns (content, total tokens).
+    pub fn chat(&self, system: &str, user: &str) -> Result<(String, usize), String> {
         let mut body = json!({
             "model": self.model,
             "messages": [
@@ -154,6 +145,27 @@ impl Client {
             .ok_or("missing choices[0].message.content")?
             .to_string();
         let tokens = data["usage"]["total_tokens"].as_u64().unwrap_or(0) as usize;
+        Ok((content, tokens))
+    }
+
+    /// Translate one batch of segments. Returns (id -> translation, total tokens).
+    pub fn translate_batch(
+        &self,
+        system: &str,
+        segments: &[&str],
+        lang_name: &str,
+    ) -> Result<(std::collections::HashMap<usize, String>, usize), String> {
+        let items = segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("<seg id={i}>{s}</seg>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let user = format!(
+            "Translate each <seg> to {lang_name}. Output format: one <seg id=N>translation</seg> per line.\n\n{items}"
+        );
+
+        let (content, tokens) = self.chat(system, &user)?;
 
         let seg_re = Regex::new(r"(?s)<seg id=(\d+)>(.*?)</seg>").unwrap();
         let results = seg_re
@@ -222,11 +234,13 @@ mod tests {
 
     #[test]
     fn system_prompt_contains_glossary_and_pad() {
-        let s = build_system_prompt("Chinese", "   \"gas\" = \"燃料\"", true);
+        let s = build_system_prompt("a book on mesh networks", "Chinese", "   \"gas\" = \"燃料\"", true);
+        assert!(s.contains("a book on mesh networks"));
         assert!(s.contains("into Chinese"));
         assert!(s.contains("\"gas\" = \"燃料\""));
         assert!(s.contains("## Style guide"));
-        let s2 = build_system_prompt("Chinese", "", false);
+        let s2 = build_system_prompt("a book", "Chinese", "", false);
         assert!(!s2.contains("## Style guide"));
+        assert!(s2.contains("no glossary provided"));
     }
 }

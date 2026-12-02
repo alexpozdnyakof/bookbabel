@@ -1,102 +1,39 @@
-//! Per-language terminology glossaries, injected into the system prompt.
+//! Glossary files: flat TOML maps ("smart contract" = "смарт-контракт")
+//! that live in the book's repository, not in this tool. Load with
+//! `--glossary`, generate with `bookbabel glossary`.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-pub fn glossary(lang: &str) -> HashMap<&'static str, &'static str> {
-    let pairs: &[(&str, &str)] = match lang {
-        "Russian" => &[
-            ("smart contract", "смарт-контракт"),
-            ("reentrancy", "реентерабельность"),
-            ("gas", "газ"),
-            ("blockchain", "блокчейн"),
-            ("wallet", "кошелёк"),
-            ("private key", "закрытый ключ"),
-            ("transaction", "транзакция"),
-            ("overflow", "переполнение"),
-            ("underflow", "антипереполнение"),
-            ("stake", "стейк"),
-            ("validator", "валидатор"),
-            ("decorator", "декоратор"),
-            ("modifier", "модификатор"),
-        ],
-        "Japanese" => &[
-            ("smart contract", "スマートコントラクト"),
-            ("reentrancy", "再入可能性"),
-            ("gas", "ガス"),
-            ("blockchain", "ブロックチェーン"),
-            ("wallet", "ウォレット"),
-            ("private key", "秘密鍵"),
-            ("transaction", "トランザクション"),
-            ("overflow", "オーバーフロー"),
-            ("underflow", "アンダーフロー"),
-            ("stake", "ステーク"),
-            ("validator", "バリデーター"),
-            ("decorator", "デコレーター"),
-            ("modifier", "修飾子"),
-        ],
-        "Korean" => &[
-            ("smart contract", "스마트 컨트랙트"),
-            ("reentrancy", "재진입"),
-            ("gas", "가스"),
-            ("blockchain", "블록체인"),
-            ("wallet", "지갑"),
-            ("private key", "개인 키"),
-            ("transaction", "트랜잭션"),
-            ("overflow", "오버플로우"),
-            ("underflow", "언더플로우"),
-            ("stake", "스테이크"),
-            ("validator", "검증인"),
-            ("decorator", "데코레이터"),
-            ("modifier", "수정자"),
-        ],
-        "Indonesian" => &[
-            ("smart contract", "kontrak pintar"),
-            ("reentrancy", "reentrancy"),
-            ("gas", "gas"),
-            ("blockchain", "blockchain"),
-            ("wallet", "dompet"),
-            ("private key", "kunci privat"),
-            ("transaction", "transaksi"),
-            ("overflow", "overflow"),
-            ("underflow", "underflow"),
-            ("stake", "stake"),
-            ("validator", "validator"),
-            ("decorator", "dekorator"),
-            ("modifier", "modifier"),
-        ],
-        "Thai" => &[
-            ("smart contract", "สัญญาอัจฉริยะ"),
-            ("reentrancy", "reentrancy"),
-            ("gas", "แก๊ส"),
-            ("blockchain", "บล็อกเชน"),
-            ("wallet", "กระเป๋าเงิน"),
-            ("private key", "กุญแจส่วนตัว"),
-            ("transaction", "ธุรกรรม"),
-            ("overflow", "โอเวอร์โฟลว์"),
-            ("underflow", "อันเดอร์โฟลว์"),
-            ("stake", "สเตค"),
-            ("validator", "วาลิเดเตอร์"),
-            ("decorator", "ดีคอเรเตอร์"),
-            ("modifier", "โมดิฟายเออร์"),
-        ],
-        "Chinese" => &[
-            ("smart contract", "智能合约"),
-            ("reentrancy", "重入"),
-            ("gas", "燃料"),
-            ("blockchain", "区块链"),
-            ("wallet", "钱包"),
-            ("private key", "私钥"),
-            ("transaction", "交易"),
-            ("overflow", "溢出"),
-            ("underflow", "下溢"),
-            ("stake", "质押"),
-            ("validator", "验证者"),
-            ("decorator", "装饰器"),
-            ("modifier", "修饰器"),
-        ],
-        _ => &[],
-    };
-    pairs.iter().cloned().collect()
+pub type Glossary = BTreeMap<String, String>;
+
+/// Load a flat TOML map from disk. Comments are allowed (TOML-native).
+pub fn load(path: &str) -> Result<Glossary, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let map: Glossary =
+        toml::from_str(&text).map_err(|e| format!("cannot parse {path}: {e}"))?;
+    Ok(map)
+}
+
+/// Render for the system prompt: one `"en" = "target"` line per term.
+pub fn render_lines(g: &Glossary) -> String {
+    g.iter()
+        .map(|(k, v)| format!("   \"{k}\" = \"{v}\""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Serialize with a header comment block so the file is self-describing.
+pub fn to_toml(g: &Glossary, lang: &str, book: &str, model: &str) -> String {
+    let body = toml::to_string(g).expect("glossary map always serializes");
+    format!(
+        "# bookbabel glossary — {lang}\n\
+         # book: {book} | model: {model}\n\
+         # REVIEW BEFORE USE: check that translations fit your book's domain,\n\
+         # delete terms you don't need, add missing ones.\n\
+         \n\
+         {body}"
+    )
 }
 
 #[cfg(test)]
@@ -104,14 +41,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chinese_terms() {
-        let g = glossary("Chinese");
-        assert_eq!(g["smart contract"], "智能合约");
-        assert_eq!(g["private key"], "私钥");
+    fn load_ethereum_example() {
+        let g = load("examples/glossary-ethereum.ru.toml").unwrap();
+        assert_eq!(g["smart contract"], "смарт-контракт");
+        assert_eq!(g["private key"], "закрытый ключ");
+        assert!(g.len() >= 10);
     }
 
     #[test]
-    fn unknown_lang_empty() {
-        assert!(glossary("Klingon").is_empty());
+    fn toml_roundtrip_with_header() {
+        let mut g = Glossary::new();
+        g.insert("mesh network".to_string(), "ячеистая сеть".to_string());
+        g.insert("firmware".to_string(), "прошивка".to_string());
+        let text = to_toml(&g, "Russian", "a book on mesh networks", "grok-4.6");
+        assert!(text.contains("# REVIEW BEFORE USE"));
+        // header comments must not break parsing
+        let back: Glossary = toml::from_str(&text).unwrap();
+        assert_eq!(back, g);
+    }
+
+    #[test]
+    fn render_lines_format() {
+        let mut g = Glossary::new();
+        g.insert("gas".to_string(), "燃料".to_string());
+        assert_eq!(render_lines(&g), "   \"gas\" = \"燃料\"");
     }
 }

@@ -166,9 +166,15 @@ pub fn parse(text: &str) -> Result<Catalog, String> {
                     msgid: std::mem::take(&mut msgid),
                     msgstr: std::mem::take(&mut msgstr),
                 });
-                entry_open = false;
+                #[allow(unused_assignments)]
+                {
+                    entry_open = false;
+                }
             }
-            field = Field::None;
+            #[allow(unused_assignments)]
+            {
+                field = Field::None;
+            }
         }};
     }
 

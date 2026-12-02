@@ -1,6 +1,6 @@
 [package]
 name = "bookbabel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Translate mdBook/gettext PO catalogs with any OpenAI-compatible LLM API"
 license = "MIT"
@@ -12,6 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 dotenvy = "0.15"
 regex = "1"
+toml = "0.8"
 
 [profile.release]
 lto = true
