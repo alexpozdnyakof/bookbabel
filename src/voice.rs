@@ -158,7 +158,7 @@ pub fn build_chapters(
     chapter_filter: Option<&str>,
 ) -> Vec<Chapter> {
     let mut chapters: Vec<Chapter> = Vec::new();
-    let mut current: Option<usize> = None;
+    let mut by_slug: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for entry in &catalog.entries {
         if entry.msgid.trim().is_empty() {
@@ -172,15 +172,16 @@ pub fn build_chapters(
                 continue;
             }
         }
-        if current.map(|i| chapters[i].slug != slug).unwrap_or(true) {
+        // entries of one chapter are NOT necessarily adjacent in the POT:
+        // headings shared with SUMMARY.md sit in the TOC block at the top
+        let ci = *by_slug.entry(slug.clone()).or_insert_with(|| {
             chapters.push(Chapter {
                 slug: slug.clone(),
                 title: String::new(),
                 items: Vec::new(),
             });
-            current = Some(chapters.len() - 1);
-        }
-        let ci = current.unwrap();
+            chapters.len() - 1
+        });
 
         // speak the translation if present, else the original
         let source = if entry.msgstr.trim().is_empty() {
