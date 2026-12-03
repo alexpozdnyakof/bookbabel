@@ -2,6 +2,8 @@ mod extract;
 mod glossary;
 mod po;
 mod translator;
+mod tts;
+mod voice;
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use std::process::ExitCode;
@@ -23,6 +25,8 @@ enum Cmd {
     Translate(TranslateArgs),
     /// Generate glossary TOML files from a POT/PO catalog (review before use!)
     Glossary(GlossaryArgs),
+    /// Generate an audiobook from a PO/POT catalog (TTS + code narration)
+    Voice(VoiceArgs),
 }
 
 #[derive(ClapArgs)]
@@ -125,7 +129,73 @@ struct GlossaryArgs {
     api: ApiArgs,
 }
 
-/// Apply OPENAI_BASE_URL / MODEL env overrides, then require the API key.
+#[derive(ClapArgs)]
+struct VoiceArgs {
+    /// PO or POT file (translated msgstr is spoken when present, else msgid)
+    #[arg(long)]
+    po: String,
+
+    /// BCP-47 language code for TTS, e.g. "en", "ru"
+    #[arg(long)]
+    lang_code: String,
+
+    /// Language name for narrator prompts, e.g. "English"
+    #[arg(long)]
+    lang: String,
+
+    /// Book title used in narrator prompts
+    #[arg(long, default_value = "a technical book")]
+    book_title: String,
+
+    /// Glossary TOML for the code narrator
+    #[arg(long)]
+    glossary: Option<String>,
+
+    /// TTS voice id (Grok: eve, ara, rex, sal, leo)
+    #[arg(long, default_value = "sal")]
+    voice: String,
+
+    /// TTS model name
+    #[arg(long, default_value = "grok-tts")]
+    tts_model: String,
+
+    /// TTS API base URL
+    #[arg(long, default_value = "https://api.x.ai/v1")]
+    tts_base_url: String,
+
+    /// Code block handling
+    #[arg(long, default_value = "narrate", value_name = "narrate|announce|skip")]
+    code_mode: String,
+
+    /// Only this chapter slug, e.g. "chapter_9"
+    #[arg(long)]
+    chapter: Option<String>,
+
+    /// Max TTS requests this run (0 = no limit) — for demos
+    #[arg(long, default_value_t = 0)]
+    limit: usize,
+
+    /// Output directory
+    #[arg(long, default_value = "audio")]
+    out: String,
+
+    /// MP3 bitrate for chapter files
+    #[arg(long, default_value = "64k")]
+    bitrate: String,
+
+    /// Estimate cost without calling APIs
+    #[arg(long)]
+    estimate: bool,
+
+    /// $ per 1M TTS characters (for --estimate and the final report)
+    #[arg(long, default_value_t = 4.2)]
+    tts_price: f64,
+
+    #[command(flatten)]
+    api: ApiArgs,
+}
+
+
 fn resolve_api(api: &mut ApiArgs) -> Result<String, String> {
     if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
         if api.base_url == "https://api.openai.com/v1" {
@@ -407,10 +477,326 @@ fn run_glossary(mut args: GlossaryArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn ffprobe_duration(path: &str) -> Option<f64> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            path,
+        ])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+fn run_voice(mut args: VoiceArgs) -> ExitCode {
+    let api_key = match resolve_api(&mut args.api) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for tool in ["ffmpeg", "ffprobe"] {
+        if std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("{tool} not found — install ffmpeg first");
+            return ExitCode::FAILURE;
+        }
+    }
+    let code_mode = match args.code_mode.as_str() {
+        "narrate" => voice::CodeMode::Narrate,
+        "announce" => voice::CodeMode::Announce,
+        "skip" => voice::CodeMode::Skip,
+        other => {
+            eprintln!("bad --code-mode {other:?}, expected narrate|announce|skip");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let text = match std::fs::read_to_string(&args.po) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", args.po);
+            return ExitCode::FAILURE;
+        }
+    };
+    let catalog = match po::parse(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cannot parse {}: {e}", args.po);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut chapters = voice::build_chapters(&catalog, code_mode, args.chapter.as_deref());
+    let n_items: usize = chapters.iter().map(|c| c.items.len()).sum();
+    if chapters.is_empty() || n_items == 0 {
+        println!("Nothing to voice.");
+        return ExitCode::SUCCESS;
+    }
+
+    if args.estimate {
+        let speech_chars: usize = chapters
+            .iter()
+            .flat_map(|c| &c.items)
+            .map(|i| match i {
+                voice::Item::Speak(s) => s.text.len(),
+                voice::Item::PendingCode { announce, .. } => announce.len() + 200, // ~narration
+            })
+            .sum();
+        let n_code: usize = chapters
+            .iter()
+            .flat_map(|c| &c.items)
+            .filter(|i| matches!(i, voice::Item::PendingCode { .. }))
+            .count();
+        let tts_cost = speech_chars as f64 / 1e6 * args.tts_price;
+        let narr_cost = n_code as f64 * 800.0 / 1e6 * 2.0 + n_code as f64 * 200.0 / 1e6 * 6.0;
+        println!("Chapters:  {}", chapters.len());
+        println!("Items:     {n_items} ({n_code} code listings to narrate)");
+        println!("TTS chars: ~{speech_chars}");
+        println!("TTS cost:      ~${tts_cost:.2} (at ${:.2}/1M chars)", args.tts_price);
+        println!("Narrator cost: ~${narr_cost:.2}");
+        return ExitCode::SUCCESS;
+    }
+
+    let cache_dir = format!("{}/.cache", args.out);
+    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+        eprintln!("cannot create {cache_dir}: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    // Resolve code narrations via LLM (in place, order preserved).
+    if code_mode == voice::CodeMode::Narrate {
+        let gloss_lines = match &args.glossary {
+            Some(path) => match glossary::load(path) {
+                Ok(g) => glossary::render_lines(&g),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => String::new(),
+        };
+        let narrator = translator::Client::new(
+            &args.api.base_url,
+            &api_key,
+            &args.api.model,
+            args.api.reasoning_effort.clone(),
+        );
+        let system = voice::narrator_prompt(&args.lang, &gloss_lines);
+        let mut n_narrated = 0usize;
+        let mut narr_tokens = 0usize;
+        for ch in &mut chapters {
+            for item in &mut ch.items {
+                if let voice::Item::PendingCode { code, announce } = item {
+                    let user = voice::narrator_user(&args.book_title, code);
+                    let spoken = match narrator.chat(&system, &user) {
+                        Ok((text, tokens)) => {
+                            narr_tokens += tokens;
+                            text.trim().to_string()
+                        }
+                        Err(e) => {
+                            eprintln!("  narrator failed ({e}), falling back to announce");
+                            announce.clone()
+                        }
+                    };
+                    *item = voice::Item::Speak(voice::SpeechItem {
+                        text: spoken,
+                        pause_ms: 600,
+                        narrated: true,
+                    });
+                    n_narrated += 1;
+                    if n_narrated % 20 == 0 {
+                        println!("  narrated {n_narrated} code listings (~{narr_tokens} tokens)");
+                    }
+                }
+            }
+        }
+        println!("Narrated {n_narrated} code listings (~{narr_tokens} LLM tokens)");
+    }
+
+    // Collect speakable items in order; apply --limit.
+    let tts = tts::TtsClient::new(
+        &args.tts_base_url,
+        &api_key,
+        &args.tts_model,
+        &args.voice,
+        &args.lang_code,
+    );
+    let out_dir = format!("{}/{}", args.out, args.lang_code);
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("cannot create {out_dir}: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    // silence files per distinct pause value
+    let mut silences: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    for &ms in chapters
+        .iter()
+        .flat_map(|c| &c.items)
+        .filter_map(|i| match i {
+            voice::Item::Speak(s) => Some(s.pause_ms),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .iter()
+    {
+        let path = format!("{cache_dir}/silence-{ms}.mp3");
+        if !std::path::Path::new(&path).exists() {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y", "-v", "error",
+                    "-f", "lavfi",
+                    "-i", "anullsrc=r=44100:cl=mono",
+                    "-t", &format!("{:.3}", ms as f64 / 1000.0),
+                    path.as_str(),
+                ])
+                .status();
+            if !matches!(status, Ok(s) if s.success()) {
+                eprintln!("ffmpeg failed to generate silence");
+                return ExitCode::FAILURE;
+            }
+        }
+        silences.insert(ms, path);
+    }
+
+    let mut total_chars = 0usize;
+    let mut synth_count = 0usize;
+    let mut cache_hits = 0usize;
+    let mut budget = if args.limit > 0 { args.limit } else { usize::MAX };
+    let mut manifest: Vec<serde_json::Value> = Vec::new();
+
+    'chapters: for (idx, ch) in chapters.iter().enumerate() {
+        let mut concat_lines: Vec<String> = Vec::new();
+        let mut items_done = 0usize;
+
+        for item in &ch.items {
+            let voice::Item::Speak(s) = item else { continue };
+            for piece in tts::split_for_tts(&s.text) {
+                if budget == 0 {
+                    println!("--limit reached, stopping (chapters already built are kept)");
+                    break 'chapters;
+                }
+                let key = tts::cache_key(&piece, &args.voice, &args.tts_model, &args.lang_code);
+                let path = format!("{cache_dir}/{key}.mp3");
+                if std::path::Path::new(&path).exists() {
+                    cache_hits += 1;
+                } else {
+                    let mut bytes = None;
+                    for attempt in 1..=3 {
+                        match tts.synthesize(&piece) {
+                            Ok(b) => {
+                                bytes = Some(b);
+                                break;
+                            }
+                            Err(e) => {
+                                eprintln!("  tts retry {attempt}/3: {e}");
+                                std::thread::sleep(std::time::Duration::from_secs(5 * attempt));
+                            }
+                        }
+                    }
+                    let Some(b) = bytes else {
+                        eprintln!("  tts failed after 3 attempts, item skipped");
+                        continue;
+                    };
+                    if let Err(e) = std::fs::write(&path, b) {
+                        eprintln!("cannot write {path}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    total_chars += piece.len();
+                    synth_count += 1;
+                    if synth_count % 25 == 0 {
+                        println!("  synthesized {synth_count} segments (~{total_chars} chars)");
+                    }
+                    budget = budget.saturating_sub(1);
+                }
+                concat_lines.push(format!("file '{path}'"));
+            }
+            if let Some(sil) = silences.get(&s.pause_ms) {
+                concat_lines.push(format!("file '{sil}'"));
+            }
+            items_done += 1;
+        }
+
+        if concat_lines.is_empty() {
+            continue;
+        }
+        let list_path = format!("{cache_dir}/concat-{}.txt", ch.slug);
+        if let Err(e) = std::fs::write(&list_path, concat_lines.join("\n")) {
+            eprintln!("cannot write {list_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+        let out_file = format!("{out_dir}/{}.mp3", ch.slug);
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "concat", "-safe", "0",
+                "-i", list_path.as_str(),
+                "-ac", "1", "-ar", "44100",
+                "-b:a", args.bitrate.as_str(),
+                out_file.as_str(),
+            ])
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("ffmpeg concat failed for {}", ch.slug);
+            return ExitCode::FAILURE;
+        }
+        let duration = ffprobe_duration(&out_file).unwrap_or(0.0);
+        println!(
+            "chapter {} ({}): {:.1} min, {} items",
+            idx + 1,
+            ch.slug,
+            duration / 60.0,
+            items_done
+        );
+        manifest.push(serde_json::json!({
+            "slug": ch.slug,
+            "title": ch.title,
+            "file": format!("{}.mp3", ch.slug),
+            "duration_s": duration.round() as u64,
+            "voice": args.voice,
+            "model": args.tts_model,
+            "language": args.lang_code,
+        }));
+    }
+
+    let manifest_path = format!("{out_dir}/manifest.json");
+    if let Err(e) = std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    ) {
+        eprintln!("cannot write {manifest_path}: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let narrated_total: usize = chapters
+        .iter()
+        .flat_map(|c| &c.items)
+        .filter(|i| matches!(i, voice::Item::Speak(s) if s.narrated))
+        .count();
+    let cost = total_chars as f64 / 1e6 * args.tts_price;
+    println!(
+        "Done: {} chapters, {} synthesized + {} cache hits ({} narrated listings), ~{total_chars} TTS chars (~${cost:.2}).",
+        manifest.len(),
+        synth_count,
+        cache_hits,
+        narrated_total
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     dotenvy::dotenv().ok();
     match Cli::parse().cmd {
         Cmd::Translate(args) => run_translate(args),
         Cmd::Glossary(args) => run_glossary(args),
+        Cmd::Voice(args) => run_voice(args),
     }
 }

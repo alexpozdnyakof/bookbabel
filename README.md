@@ -25,6 +25,10 @@ for about $40 in API credits.
   terms from your book with the LLM and writes per-language TOML files you
   review before translating. The tool is domain-agnostic — works for a book
   on Ethereum, mesh networks, or ESP32 alike.
+- **Audiobook output (`bookbabel voice`)**: turns the same catalog into a
+  narrated audiobook — prose via TTS, code listings via an LLM *narrator*
+  that explains the code aloud instead of spelling it out. Cached per
+  segment, so re-runs after edits only re-voice what changed.
 - **Idempotent, resumable**: state lives in the `.po` file. Crash-safe,
   re-runnable, and interchangeable with other gettext tools.
 
@@ -88,6 +92,42 @@ Glossaries live in *your book's repository*, versioned alongside the
 translations. Example files for the Ethereum domain:
 [`examples/`](examples).
 
+## Audiobooks
+
+`bookbabel voice` turns a catalog into a narrated audiobook. Chapters are
+reconstructed from the `#: src/...` refs the xgettext step leaves in every
+entry, markdown is converted to speakable prose (links read as their text,
+tables announced, headings get a beat of silence), and **code listings are
+handled by an LLM narrator**: instead of reading syntax aloud, it explains
+what the listing shows and walks through the flow ("first it checks the
+balance, then sends the ether, and only after that updates the state") in
+the book's language, using your glossary. Requires `ffmpeg`.
+
+```sh
+# estimate first
+bookbabel voice --po po/messages.pot --lang-code en --lang English --estimate
+
+# one chapter as a demo
+bookbabel voice --po po/messages.pot --lang-code en --lang English \
+    --book-title "My Book" --chapter chapter_9 --voice sal
+
+# the whole book (translated msgstr is spoken when present, else msgid —
+# so the same command voices the original language from a POT file)
+bookbabel voice --po po/ru.po --lang-code ru --lang Russian \
+    --glossary glossaries/glossary.ru.toml --voice sal
+```
+
+Output: `audio/<lang>/<chapter>.mp3` (64k mono by default) plus a
+`manifest.json` with titles and durations — ready to wire into an HTML
+`<audio>` player or a podcast feed. Every TTS segment is cached by content
+hash, so re-running after upstream edits re-voices only changed segments.
+
+Code handling: `--code-mode narrate|announce|skip` (default `narrate`).
+TTS defaults target xAI Grok TTS (`--tts-base-url https://api.x.ai/v1`,
+`--tts-model grok-tts`, voices: eve, ara, rex, sal, leo); any endpoint
+speaking the same request shape works. `--limit N` caps TTS requests for
+cheap demos; `--estimate` prints chapter/char/cost counts without API calls.
+
 ## Providers
 
 Any OpenAI-compatible endpoint works — only `--base-url` and `--model` change:
@@ -136,6 +176,23 @@ bookbabel glossary
   --out <DIR>               output directory [default: glossaries]
   --book-title <TITLE>      book title for prompts
   --freq-hint               add n-gram frequency hints to extraction
+
+bookbabel voice
+  --po <FILE>               PO/POT file (msgstr spoken if present, else msgid)
+  --lang-code <CODE>        BCP-47 code for TTS, e.g. "en"
+  --lang <NAME>             language name for narrator prompts
+  --book-title <TITLE>      book title for narrator prompts
+  --glossary <FILE>         TOML glossary for the narrator
+  --voice <ID>              TTS voice [default: sal]
+  --tts-model <NAME>        [default: grok-tts]
+  --tts-base-url <URL>      [default: https://api.x.ai/v1]
+  --code-mode <MODE>        narrate | announce | skip [default: narrate]
+  --chapter <SLUG>          only this chapter, e.g. "chapter_9"
+  --limit <N>               max TTS requests this run
+  --out <DIR>               output directory [default: audio]
+  --bitrate <RATE>          chapter MP3 bitrate [default: 64k]
+  --estimate                estimate cost without API calls
+  --tts-price <USD>         $ per 1M TTS chars [default: 4.2]
 
 common
   --model <NAME>            [default: gpt-4o-mini, or $MODEL]
