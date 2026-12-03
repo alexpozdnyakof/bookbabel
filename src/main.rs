@@ -596,15 +596,26 @@ fn run_voice(mut args: VoiceArgs) -> ExitCode {
         for ch in &mut chapters {
             for item in &mut ch.items {
                 if let voice::Item::PendingCode { code, announce } = item {
-                    let user = voice::narrator_user(&args.book_title, code);
-                    let spoken = match narrator.chat(&system, &user) {
-                        Ok((text, tokens)) => {
-                            narr_tokens += tokens;
-                            text.trim().to_string()
-                        }
-                        Err(e) => {
-                            eprintln!("  narrator failed ({e}), falling back to announce");
-                            announce.clone()
+                    // narrations are cached by code+model+lang: re-runs after
+                    // an interrupted build don't re-spend LLM tokens
+                    let nkey = tts::cache_key(code, "narrator", &args.api.model, &args.lang);
+                    let npath = format!("{cache_dir}/narr-{nkey}.txt");
+                    let spoken = match std::fs::read_to_string(&npath) {
+                        Ok(cached) if !cached.trim().is_empty() => cached,
+                        _ => {
+                            let user = voice::narrator_user(&args.book_title, code);
+                            match narrator.chat(&system, &user) {
+                                Ok((text, tokens)) => {
+                                    narr_tokens += tokens;
+                                    let t = text.trim().to_string();
+                                    std::fs::write(&npath, &t).ok();
+                                    t
+                                }
+                                Err(e) => {
+                                    eprintln!("  narrator failed ({e}), falling back to announce");
+                                    announce.clone()
+                                }
+                            }
                         }
                     };
                     *item = voice::Item::Speak(voice::SpeechItem {
@@ -717,10 +728,16 @@ fn run_voice(mut args: VoiceArgs) -> ExitCode {
                     }
                     budget = budget.saturating_sub(1);
                 }
-                concat_lines.push(format!("file '{path}'"));
+                let abs = std::fs::canonicalize(&path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                concat_lines.push(format!("file '{abs}'"));
             }
             if let Some(sil) = silences.get(&s.pause_ms) {
-                concat_lines.push(format!("file '{sil}'"));
+                let abs = std::fs::canonicalize(sil)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| sil.clone());
+                concat_lines.push(format!("file '{abs}'"));
             }
             items_done += 1;
         }
