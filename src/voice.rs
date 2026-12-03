@@ -38,14 +38,17 @@ pub fn is_code_block(msgid: &str) -> bool {
 }
 
 fn chapter_slug(comments: &[String]) -> Option<String> {
+    // An entry may be referenced from several files ("#: src/SUMMARY.md
+    // src/chapter_9.md") — the TOC ref must not hide the real chapter ref.
     for c in comments {
-        if let Some(rest) = c.strip_prefix("#: src/") {
-            let file = rest.split_whitespace().next()?;
-            if file == "SUMMARY.md" {
-                return None; // TOC duplicates chapter titles
+        if let Some(rest) = c.strip_prefix("#: ") {
+            for file in rest.split_whitespace() {
+                let Some(stem) = file.strip_prefix("src/") else { continue };
+                if stem == "SUMMARY.md" {
+                    continue;
+                }
+                return Some(stem.trim_end_matches(".md").to_string());
             }
-            let stem = file.rsplit('/').next()?.trim_end_matches(".md");
-            return Some(stem.to_string());
         }
     }
     None
@@ -207,17 +210,19 @@ pub fn build_chapters(
             continue;
         }
 
-        let is_heading = source.trim_start().starts_with('#');
         let text = md_to_speech(source);
         if text.is_empty() {
             continue;
         }
-        if chapters[ci].title.is_empty() && is_heading {
+        // xgettext strips '#' from headings, so markdown markers can't
+        // identify them — but the first entry of a chapter IS its heading.
+        let is_first = chapters[ci].items.is_empty();
+        if is_first {
             chapters[ci].title = text.clone();
         }
         chapters[ci].items.push(Item::Speak(SpeechItem {
             text,
-            pause_ms: if is_heading { 900 } else { 500 },
+            pause_ms: if is_first { 900 } else { 500 },
             narrated: false,
         }));
     }
@@ -269,6 +274,9 @@ mod tests {
         assert_eq!(chapter_slug(&c), Some("chapter_9".to_string()));
         let toc = vec!["#: src/SUMMARY.md".to_string()];
         assert_eq!(chapter_slug(&toc), None);
+        // TOC label shared with the chapter heading: the chapter ref wins
+        let shared = vec!["#: src/SUMMARY.md src/preface.md".to_string()];
+        assert_eq!(chapter_slug(&shared), Some("preface".to_string()));
     }
 
     #[test]
