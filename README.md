@@ -1,4 +1,10 @@
-# bookbabel
+<p align="center">
+  <img src="hero.png" alt="bookbabel" width="640">
+</p>
+
+<h1 align="center">bookbabel</h1>
+
+<p align="center">A Rust tool for smart book translation and narration.</p>
 
 Translate [mdBook](https://rust-lang.github.io/mdBook/) documentation (or any
 gettext `.po` catalog) into other languages using any OpenAI-compatible LLM
