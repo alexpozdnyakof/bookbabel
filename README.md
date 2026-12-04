@@ -2,7 +2,7 @@
   <img src="hero.png" alt="BookBabel" width="100%">
 </p>
 
-<h1 align="center">BookBabel</h1>
+<p align="center"><font size="6"><b>BookBabel</b></font></p>
 
 <p align="center">A Rust tool for smart book translation and narration.</p>
 
