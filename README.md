@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="hero.png" alt="bookbabel" width="640">
+  <img src="hero.png" alt="BookBabel" width="100%">
 </p>
 
-<h1 align="center">bookbabel</h1>
+<h1 align="center">BookBabel</h1>
 
 <p align="center">A Rust tool for smart book translation and narration.</p>
 
