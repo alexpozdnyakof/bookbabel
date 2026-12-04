@@ -6,10 +6,10 @@
 
 <p align="center">A Rust tool for smart book translation and narration.</p>
 
-Translate [mdBook](https://rust-lang.github.io/mdBook/) documentation (or any
-gettext `.po` catalog) into other languages using any OpenAI-compatible LLM
-API. Built to translate *Mastering Ethereum, 2nd Edition* into 10 languages
-for about $40 in API credits.
+<p align="center">Translate <a href="https://rust-lang.github.io/mdBook/">mdBook</a> documentation (or any
+gettext <code>.po</code> catalog) into other languages using any OpenAI-compatible LLM
+API. Built to translate <i>Mastering Ethereum, 2nd Edition</i> into 10 languages
+for about $40 in API credits.</p>
 
 ## Why not just "paste the book into ChatGPT"
 
