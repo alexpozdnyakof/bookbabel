@@ -1,6 +1,6 @@
 [package]
 name = "bookbabel"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Translate mdBook/gettext PO catalogs with any OpenAI-compatible LLM API"
 license = "MIT"
