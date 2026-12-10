@@ -1,4 +1,5 @@
 mod extract;
+mod format;
 mod glossary;
 mod po;
 mod translator;
@@ -6,13 +7,14 @@ mod tts;
 mod voice;
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
+use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
     name = "bookbabel",
     version,
-    about = "Translate gettext PO catalogs (e.g. mdBook books) with any OpenAI-compatible LLM API"
+    about = "Translate and narrate technical books (mdBook + AsciiDoc) via gettext and any OpenAI-compatible LLM API"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -21,12 +23,65 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Extract translatable segments from a book into a gettext POT catalog
+    Extract(ExtractArgs),
+    /// Render a translated static site for one language
+    Build(BuildArgs),
     /// Translate a PO catalog in place
     Translate(TranslateArgs),
     /// Generate glossary TOML files from a POT/PO catalog (review before use!)
     Glossary(GlossaryArgs),
     /// Generate an audiobook from a PO/POT catalog (TTS + code narration)
     Voice(VoiceArgs),
+}
+
+#[derive(ClapArgs)]
+struct FormatArgs {
+    /// Book source directory (used for format auto-detection and timelines)
+    #[arg(long, default_value = ".")]
+    src: String,
+
+    /// Book format: auto-detected from book.toml or *.adoc
+    #[arg(long, default_value = "auto", value_name = "auto|mdbook|asciidoc")]
+    format: String,
+}
+
+#[derive(ClapArgs)]
+struct ExtractArgs {
+    /// Book source directory
+    #[arg(long, default_value = ".")]
+    src: String,
+
+    /// Output POT file
+    #[arg(long, default_value = "po/messages.pot")]
+    out: String,
+
+    /// Book format: auto-detected from book.toml or *.adoc
+    #[arg(long, default_value = "auto", value_name = "auto|mdbook|asciidoc")]
+    format: String,
+}
+
+#[derive(ClapArgs)]
+struct BuildArgs {
+    /// Target language code, e.g. "ru"
+    #[arg(long)]
+    lang: String,
+
+    /// Book source directory
+    #[arg(long, default_value = ".")]
+    src: String,
+
+    /// Directory containing messages.pot and <lang>.po
+    #[arg(long, default_value = "po")]
+    po_dir: String,
+
+    /// Output directory for the rendered site
+    #[arg(long)]
+    out: String,
+
+    /// Book format: auto-detected from book.toml or *.adoc
+    #[arg(long, default_value = "auto", value_name = "auto|mdbook|asciidoc")]
+    format: String,
 }
 
 #[derive(ClapArgs)]
@@ -100,6 +155,9 @@ struct TranslateArgs {
     limit: usize,
 
     #[command(flatten)]
+    fmt: FormatArgs,
+
+    #[command(flatten)]
     api: ApiArgs,
 }
 
@@ -124,6 +182,9 @@ struct GlossaryArgs {
     /// Add deterministic n-gram frequency hints to extraction prompts
     #[arg(long)]
     freq_hint: bool,
+
+    #[command(flatten)]
+    fmt: FormatArgs,
 
     #[command(flatten)]
     api: ApiArgs,
@@ -192,6 +253,9 @@ struct VoiceArgs {
     tts_price: f64,
 
     #[command(flatten)]
+    fmt: FormatArgs,
+
+    #[command(flatten)]
     api: ApiArgs,
 }
 
@@ -233,12 +297,79 @@ fn needs_translation(entry: &po::Entry, args: &TranslateArgs) -> bool {
     true
 }
 
-fn run_translate(mut args: TranslateArgs) -> ExitCode {
-    let api_key = match resolve_api(&mut args.api) {
-        Ok(k) => k,
+fn resolve_format(kind: &str, src: &str) -> Result<Box<dyn format::BookFormat>, String> {
+    let k = format::FormatKind::parse(kind)?;
+    k.resolve(Path::new(src))
+}
+
+fn run_extract(args: ExtractArgs) -> ExitCode {
+    let fmt = match resolve_format(&args.format, &args.src) {
+        Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
+        }
+    };
+    match fmt.extract(Path::new(&args.src), Path::new(&args.out)) {
+        Ok(()) => {
+            println!("extracted {} segments into {} (format: {})",
+                po::parse(&std::fs::read_to_string(&args.out).unwrap_or_default())
+                    .map(|c| c.entries.len())
+                    .unwrap_or(0),
+                args.out,
+                fmt.name()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_build(args: BuildArgs) -> ExitCode {
+    let fmt = match resolve_format(&args.format, &args.src) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match fmt.render(
+        Path::new(&args.src),
+        Path::new(&args.po_dir),
+        &args.lang,
+        Path::new(&args.out),
+    ) {
+        Ok(()) => {
+            println!("rendered {} site into {} (format: {})", args.lang, args.out, fmt.name());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_translate(mut args: TranslateArgs) -> ExitCode {
+    let fmt = match resolve_format(&args.fmt.format, &args.fmt.src) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let api_key = if args.estimate {
+        String::new()
+    } else {
+        match resolve_api(&mut args.api) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -304,8 +435,13 @@ fn run_translate(mut args: TranslateArgs) -> ExitCode {
         },
         None => String::new(),
     };
-    let system =
-        translator::build_system_prompt(&args.book_title, &args.lang, &gloss_lines, args.cache_pad);
+    let system = translator::build_system_prompt(
+        &args.book_title,
+        &args.lang,
+        fmt.markup_name(),
+        &gloss_lines,
+        args.cache_pad,
+    );
 
     println!(
         "Translating {} segments in {} (model: {})",
@@ -352,7 +488,7 @@ fn run_translate(mut args: TranslateArgs) -> ExitCode {
 
         for (j, &idx) in batch.iter().enumerate() {
             match results.get(&j) {
-                Some(tr) if translator::validate(&catalog.entries[idx].msgid, tr) => {
+                Some(tr) if translator::validate(&*fmt, &catalog.entries[idx].msgid, tr) => {
                     catalog.entries[idx].msgstr = tr.clone();
                     catalog.entries[idx].set_fuzzy(false);
                     done += 1;
@@ -383,6 +519,13 @@ fn run_translate(mut args: TranslateArgs) -> ExitCode {
 }
 
 fn run_glossary(mut args: GlossaryArgs) -> ExitCode {
+    let fmt = match resolve_format(&args.fmt.format, &args.fmt.src) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let api_key = match resolve_api(&mut args.api) {
         Ok(k) => k,
         Err(e) => {
@@ -442,6 +585,7 @@ fn run_glossary(mut args: GlossaryArgs) -> ExitCode {
     );
 
     let generated = match extract::generate(
+        &*fmt,
         &client,
         &args.book_title,
         &msgids,
@@ -491,11 +635,22 @@ fn ffprobe_duration(path: &str) -> Option<f64> {
 }
 
 fn run_voice(mut args: VoiceArgs) -> ExitCode {
-    let api_key = match resolve_api(&mut args.api) {
-        Ok(k) => k,
+    let fmt = match resolve_format(&args.fmt.format, &args.fmt.src) {
+        Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
+        }
+    };
+    let api_key = if args.estimate {
+        String::new()
+    } else {
+        match resolve_api(&mut args.api) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     for tool in ["ffmpeg", "ffprobe"] {
@@ -535,7 +690,12 @@ fn run_voice(mut args: VoiceArgs) -> ExitCode {
         }
     };
 
-    let mut chapters = voice::build_chapters(&catalog, code_mode, args.chapter.as_deref());
+    let mut chapters = fmt.build_chapters(
+        Path::new(&args.fmt.src),
+        &catalog,
+        code_mode,
+        args.chapter.as_deref(),
+    );
     let n_items: usize = chapters.iter().map(|c| c.items.len()).sum();
     if chapters.is_empty() || n_items == 0 {
         println!("Nothing to voice.");
@@ -812,6 +972,8 @@ fn run_voice(mut args: VoiceArgs) -> ExitCode {
 fn main() -> ExitCode {
     dotenvy::dotenv().ok();
     match Cli::parse().cmd {
+        Cmd::Extract(args) => run_extract(args),
+        Cmd::Build(args) => run_build(args),
         Cmd::Translate(args) => run_translate(args),
         Cmd::Glossary(args) => run_glossary(args),
         Cmd::Voice(args) => run_voice(args),

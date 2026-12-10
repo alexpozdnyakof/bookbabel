@@ -180,6 +180,9 @@ pub fn parse(text: &str) -> Result<Catalog, String> {
 
     for raw in text.lines() {
         let line = raw.trim_end();
+        if line.starts_with("#~") {
+            continue; // obsolete entry left by msgmerge/po4a
+        }
         if line.starts_with('#') {
             comments.push(line.to_string());
             continue;

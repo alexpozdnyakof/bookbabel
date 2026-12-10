@@ -6,20 +6,21 @@
 
 <p align="center">A Rust tool for smart book translation and narration.</p>
 
-<p align="center">Translate <a href="https://rust-lang.github.io/mdBook/">mdBook</a> documentation (or any
+<p align="center">Translate <a href="https://rust-lang.github.io/mdBook/">mdBook</a> and AsciiDoc books (or any
 gettext <code>.po</code> catalog) into other languages using any OpenAI-compatible LLM
 API. Built to translate <i>Mastering Ethereum, 2nd Edition</i> into 10 languages
 for about $40 in API credits.</p>
 
 ## Why not just "paste the book into ChatGPT"
 
-- **Gettext-native**: works on `.po` catalogs produced by
-  [mdbook-i18n-helpers](https://github.com/google/mdbook-i18n-helpers). Your
-  source tree stays untouched, so you can merge upstream changes forever
-  without conflicts.
+- **Format adapters over one gettext core**: mdBook (via `mdbook-xgettext`)
+  and AsciiDoc (via `po4a` + `asciidoctor`) share the same translation,
+  glossary and voice pipelines. Your source tree stays untouched, so you can
+  merge upstream changes forever without conflicts.
 - **Structural validation without an LLM**: every translated segment must
-  contain the exact same placeholders (backtick spans, `{name}`, `%s`, URLs)
-  as the source. Mismatches are rejected, never written.
+  contain the exact same format-specific protected tokens (code spans,
+  `{name}`, `%s`, URLs, AsciiDoc `<<cross-refs>>`) as the source. Mismatches
+  are rejected, never written.
 - **Prompt-caching aware (`--cache-pad`)**: appends a stable ~1k-token style
   guide so consecutive requests share a long common prefix — cached input
   bills at a fraction of the price (e.g. $0.50 vs $2.00 per 1M tokens on
@@ -47,34 +48,38 @@ cargo install --path .
 
 ## Quick start
 
+The format is auto-detected (`book.toml` → mdBook, `*.adoc` → AsciiDoc) or
+forced with `--format mdbook|asciidoc`. AsciiDoc mode requires `po4a` and
+`asciidoctor` on `PATH`.
+
 ```sh
 export OPENAI_API_KEY=sk-...
 
-# 1. extract the source catalog (mdbook-i18n-helpers)
-MDBOOK_OUTPUT='{"xgettext": {"pot-file": "messages.pot"}}' mdbook build -d po
+# 1. extract the source catalog
+bookbabel extract --src /path/to/book --out po/messages.pot
 msginit -i po/messages.pot -o po/zh.po -l zh
 
 # 2. generate a glossary for your book (then REVIEW the TOML files!)
-bookbabel glossary --pot po/messages.pot \
+bookbabel glossary --src /path/to/book --pot po/messages.pot \
     --langs zh:Chinese --out glossaries \
     --book-title "My Book Title" --model grok-4.6 \
     --base-url https://api.x.ai/v1 --reasoning-effort low --freq-hint
 
 # 3. translate (prose, cheap)
-bookbabel translate --po po/zh.po --lang Chinese \
+bookbabel translate --src /path/to/book --po po/zh.po --lang Chinese \
     --glossary glossaries/glossary.zh.toml \
     --book-title "My Book Title" --model grok-4.6 \
     --base-url https://api.x.ai/v1 --reasoning-effort low --cache-pad
 
 # 4. second pass over code-heavy segments (better quality)
-bookbabel translate --po po/zh.po --lang Chinese \
+bookbabel translate --src /path/to/book --po po/zh.po --lang Chinese \
     --glossary glossaries/glossary.zh.toml \
     --book-title "My Book Title" --model grok-4.6 \
     --base-url https://api.x.ai/v1 --reasoning-effort medium \
     --min-backticks 1 --overwrite --cache-pad
 
-# 5. build the translated book
-MDBOOK_BOOK__LANGUAGE=zh mdbook build -d book/zh
+# 5. build the translated static site
+bookbabel build --src /path/to/book --po-dir po --lang zh --out book/zh
 ```
 
 ## Glossary generation
@@ -162,6 +167,18 @@ bookbabel translate --po po/zh.po --lang Chinese --estimate
 ## Options
 
 ```
+bookbabel extract
+  --src <DIR>               book source directory [default: .]
+  --out <FILE>              output POT file [default: po/messages.pot]
+  --format <FMT>            auto | mdbook | asciidoc [default: auto]
+
+bookbabel build
+  --lang <CODE>             target language code, e.g. "zh"
+  --src <DIR>               book source directory [default: .]
+  --po-dir <DIR>            directory with messages.pot and <lang>.po [default: po]
+  --out <DIR>               output site directory (required)
+  --format <FMT>            auto | mdbook | asciidoc [default: auto]
+
 bookbabel translate
   --po <FILE>               PO file to translate (modified in place)
   --lang <NAME>             target language, e.g. "Chinese"
@@ -200,7 +217,9 @@ bookbabel voice
   --estimate                estimate cost without API calls
   --tts-price <USD>         $ per 1M TTS chars [default: 4.2]
 
-common
+common (translate, glossary, voice)
+  --src <DIR>               book source directory [default: .]
+  --format <FMT>            auto | mdbook | asciidoc [default: auto]
   --model <NAME>            [default: gpt-4o-mini, or $MODEL]
   --base-url <URL>          [default: https://api.openai.com/v1, or $OPENAI_BASE_URL]
   --reasoning-effort <E>    low | medium | high (xAI-style APIs)

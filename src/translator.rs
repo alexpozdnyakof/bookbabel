@@ -1,6 +1,7 @@
 //! LLM translation core: prompt construction, batching, structural
 //! validation, and the OpenAI-compatible chat-completions client.
 
+use crate::format::BookFormat;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -10,7 +11,7 @@ pub const BATCH_SIZE: usize = 32;
 const SYSTEM_TEMPLATE: &str = r#"You are a professional technical translator translating {book} into {lang}.
 
 Rules:
-1. Translate the segment to {lang}. Preserve Markdown formatting exactly (links, code spans, bold, italics, lists).
+1. Translate the segment to {lang}. Preserve {markup} formatting exactly (links, code spans, bold, italics, lists).
 2. NEVER translate code: text inside backticks, identifiers, function names, file names, URLs must stay unchanged.
 3. Keep placeholders like {{name}}, %s, [text](url) intact.
 4. Use the established terminology consistently:
@@ -54,7 +55,7 @@ const CACHE_PAD: &str = r#"
   translate them the same way every time.
 "#;
 
-pub fn build_system_prompt(book: &str, lang: &str, glossary_lines: &str, cache_pad: bool) -> String {
+pub fn build_system_prompt(book: &str, lang: &str, markup: &str, glossary_lines: &str, cache_pad: bool) -> String {
     let glossary_section = if glossary_lines.is_empty() {
         "   (no glossary provided — use the most established terminology)".to_string()
     } else {
@@ -63,6 +64,7 @@ pub fn build_system_prompt(book: &str, lang: &str, glossary_lines: &str, cache_p
     let mut system = SYSTEM_TEMPLATE
         .replace("{book}", book)
         .replace("{lang}", lang)
+        .replace("{markup}", markup)
         .replace("{glossary}", &glossary_section);
     if cache_pad {
         system.push_str(CACHE_PAD);
@@ -70,19 +72,11 @@ pub fn build_system_prompt(book: &str, lang: &str, glossary_lines: &str, cache_p
     system
 }
 
-/// Placeholders that must survive translation unchanged.
-pub fn placeholders(text: &str) -> Vec<String> {
-    let re = Regex::new(r"`[^`]+`|\{\w+\}|%[sd]|https?://[^\s)]+").unwrap();
-    re.captures_iter(text)
-        .map(|c| c.get(0).unwrap().as_str().to_string())
-        .collect()
-}
-
-/// Structural acceptance test: the multiset of placeholders must be
-/// identical in source and translation. Cheap, no LLM involved.
-pub fn validate(msgid: &str, msgstr: &str) -> bool {
-    let mut a = placeholders(msgid);
-    let mut b = placeholders(msgstr);
+/// Structural acceptance test: the multiset of format-specific protected
+/// tokens must be identical in source and translation. Cheap, no LLM.
+pub fn validate(fmt: &dyn BookFormat, msgid: &str, msgstr: &str) -> bool {
+    let mut a = fmt.protected_tokens(msgid);
+    let mut b = fmt.protected_tokens(msgstr);
     a.sort();
     b.sort();
     a == b
@@ -215,31 +209,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placeholders_match_python() {
-        let text = "Use `withdrawFunds` with {{name}} and %s, see https://example.com/x)";
-        let p = placeholders(text);
-        assert!(p.contains(&"`withdrawFunds`".to_string()));
-        // note: {\\w+} on "{{name}}" extracts "{name}" — same as Python re
-        assert!(p.contains(&"{name}".to_string()));
-        assert!(p.contains(&"%s".to_string()));
-        assert!(p.contains(&"https://example.com/x".to_string()));
-    }
-
-    #[test]
     fn validate_detects_mismatch() {
-        assert!(validate("call `f()` now", "вызовите `f()` сейчас"));
-        assert!(!validate("call `f()` now", "вызовите f() сейчас"));
-        assert!(!validate("see {{name}}", "без плейсхолдера"));
+        use crate::format::mdbook::Mdbook;
+        assert!(validate(&Mdbook, "call `f()` now", "вызовите `f()` сейчас"));
+        assert!(!validate(&Mdbook, "call `f()` now", "вызовите f() сейчас"));
+        assert!(!validate(&Mdbook, "see {{name}}", "без плейсхолдера"));
     }
 
     #[test]
     fn system_prompt_contains_glossary_and_pad() {
-        let s = build_system_prompt("a book on mesh networks", "Chinese", "   \"gas\" = \"燃料\"", true);
+        let s = build_system_prompt("a book on mesh networks", "Chinese", "Markdown", "   \"gas\" = \"燃料\"", true);
         assert!(s.contains("a book on mesh networks"));
         assert!(s.contains("into Chinese"));
         assert!(s.contains("\"gas\" = \"燃料\""));
         assert!(s.contains("## Style guide"));
-        let s2 = build_system_prompt("a book", "Chinese", "", false);
+        let s2 = build_system_prompt("a book", "Chinese", "AsciiDoc", "", false);
+        assert!(s2.contains("Preserve AsciiDoc formatting"));
         assert!(!s2.contains("## Style guide"));
         assert!(s2.contains("no glossary provided"));
     }

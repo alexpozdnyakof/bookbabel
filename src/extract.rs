@@ -4,6 +4,7 @@
 //! Pipeline: (optional) frequency hints -> per-chunk LLM extraction ->
 //! local dedupe -> LLM merge/filter -> per-language LLM translation.
 
+use crate::format::BookFormat;
 use crate::glossary::Glossary;
 use crate::translator::Client;
 use regex::Regex;
@@ -34,14 +35,6 @@ const MERGE_SYSTEM: &str = "You curate a glossary for translating a technical bo
 Pick the 30-60 most important domain terms from the candidates. Output ONLY a plain list, \
 one term per line, lowercase, no numbering, no explanations.";
 
-/// Remove everything that must not be translated anyway: code spans, URLs,
-/// placeholders, HTML tags. What remains is prose worth counting.
-pub fn strip_non_prose(text: &str) -> String {
-    let re =
-        Regex::new(r"`[^`]*`|https?://\S+|\{\w+\}|</?[a-zA-Z][^>]*>|!\[[^\]]*\]\([^)]*\)").unwrap();
-    re.replace_all(text, " ").to_string()
-}
-
 fn is_stopword(w: &str) -> bool {
     STOPWORDS.contains(&w)
 }
@@ -58,14 +51,14 @@ fn naive_singular(w: &str) -> &str {
 
 /// Frequency hints: top n-grams of prose (code stripped), bucketed by n so
 /// unigrams don't drown out the bigrams/trigrams where most terms live.
-pub fn freq_hints(msgids: &[String]) -> Vec<String> {
+pub fn freq_hints(fmt: &dyn BookFormat, msgids: &[String]) -> Vec<String> {
     let word_re = Regex::new(r"[a-z][a-z\-']+").unwrap();
     let mut unigrams: HashMap<String, usize> = HashMap::new();
     let mut bigrams: HashMap<String, usize> = HashMap::new();
     let mut trigrams: HashMap<String, usize> = HashMap::new();
 
     for msgid in msgids {
-        let prose = strip_non_prose(msgid).to_lowercase();
+        let prose = fmt.strip_non_prose(msgid).to_lowercase();
         let words: Vec<&str> = word_re.find_iter(&prose).map(|m| m.as_str()).collect();
         for (i, w) in words.iter().enumerate() {
             let singular = naive_singular(w);
@@ -176,6 +169,7 @@ pub struct Generated {
 
 /// Full generation pipeline. `langs` is (file code, language name) pairs.
 pub fn generate(
+    fmt: &dyn BookFormat,
     client: &Client,
     book: &str,
     msgids: &[String],
@@ -186,7 +180,7 @@ pub fn generate(
 
     // Stage A (optional): deterministic frequency hints for recall.
     let hints = if use_freq_hint {
-        let h = freq_hints(msgids);
+        let h = freq_hints(fmt, msgids);
         println!("Frequency hints: {} candidates", h.len());
         h
     } else {
@@ -256,16 +250,7 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strip_removes_code_and_urls() {
-        let s = strip_non_prose("Call `msg.sender` see https://x.io/a and {name} <b>bold</b> text");
-        assert!(!s.contains("msg.sender"));
-        assert!(!s.contains("https"));
-        assert!(!s.contains("{name}"));
-        assert!(s.contains("bold"));
-        assert!(s.contains("text"));
-    }
+    use crate::format::mdbook::Mdbook;
 
     #[test]
     fn freq_hints_buckets_and_plurals() {
@@ -276,7 +261,7 @@ mod tests {
                 )
             })
             .collect();
-        let hints = freq_hints(&msgids);
+        let hints = freq_hints(&Mdbook, &msgids);
         // plural merged into singular, bigram present
         assert!(hints.iter().any(|h| h == "mesh network"), "hints: {hints:?}");
         // code identifier must not leak into hints

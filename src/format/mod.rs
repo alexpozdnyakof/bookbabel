@@ -1,0 +1,176 @@
+//! Book-format seam: source extraction, static-site rendering, speech
+//! normalization and placeholder rules live behind `BookFormat`.
+
+pub mod asciidoc;
+pub mod mdbook;
+
+use crate::po::Catalog;
+use crate::voice::{Chapter, CodeMode};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechBlock {
+    Prose,
+    Code,
+    AnnounceTable,
+    Skip,
+}
+
+pub trait BookFormat {
+    fn name(&self) -> &'static str;
+
+    /// Human-readable markup name used in translator prompts.
+    fn markup_name(&self) -> &'static str;
+
+    /// Extract translatable text from `src` into a gettext POT file.
+    fn extract(&self, src: &Path, out_pot: &Path) -> Result<(), String>;
+
+    /// Render a static site for `lang` using `<po_dir>/<lang>.po` into `out`.
+    fn render(&self, src: &Path, po_dir: &Path, lang: &str, out: &Path) -> Result<(), String>;
+
+    /// Classify one catalog segment for speech / glossary preprocessing.
+    fn speech_block(&self, msgid: &str) -> SpeechBlock;
+
+    /// Convert a prose segment into speakable plain text.
+    fn speak(&self, text: &str) -> String;
+
+    /// Remove non-prose markup (code, URLs, macros) before term counting.
+    fn strip_non_prose(&self, text: &str) -> String;
+
+    /// Tokens that must survive LLM translation byte-for-byte.
+    fn protected_tokens(&self, text: &str) -> Vec<String>;
+
+    /// Build the ordered voice timeline. Default: group POT entries by their
+    /// `#: <file>` reference. Formats whose extractor omits code blocks can
+    /// override this to interleave code from the original sources.
+    fn build_chapters(
+        &self,
+        _src: &Path,
+        catalog: &Catalog,
+        code_mode: CodeMode,
+        chapter_filter: Option<&str>,
+    ) -> Vec<Chapter> {
+        crate::voice::chapters_from_catalog(self, catalog, code_mode, chapter_filter)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatKind {
+    Auto,
+    Mdbook,
+    Asciidoc,
+}
+
+impl FormatKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "mdbook" => Ok(Self::Mdbook),
+            "asciidoc" => Ok(Self::Asciidoc),
+            other => Err(format!("bad --format {other:?}, expected auto|mdbook|asciidoc")),
+        }
+    }
+
+    pub fn resolve(self, src: &Path) -> Result<Box<dyn BookFormat>, String> {
+        let kind = match self {
+            Self::Auto => detect(src)?,
+            k => k,
+        };
+        Ok(match kind {
+            Self::Mdbook => Box::new(mdbook::Mdbook),
+            Self::Asciidoc => Box::new(asciidoc::Asciidoc),
+            Self::Auto => unreachable!(),
+        })
+    }
+}
+
+fn detect(src: &Path) -> Result<FormatKind, String> {
+    let has_mdbook = src.join("book.toml").exists();
+    let has_asciidoc = find_adoc(src)?.len() > 0;
+    match (has_mdbook, has_asciidoc) {
+        (true, false) => Ok(FormatKind::Mdbook),
+        (false, true) => Ok(FormatKind::Asciidoc),
+        (true, true) => Err(format!(
+            "{} contains both book.toml and .adoc files — pass --format explicitly",
+            src.display()
+        )),
+        (false, false) => Err(format!(
+            "cannot detect book format in {} (expected book.toml or .adoc files)",
+            src.display()
+        )),
+    }
+}
+
+/// All translatable AsciiDoc files, in reading order (preface, ch01.., appendices).
+pub fn find_adoc(src: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let rd = std::fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+    for entry in rd {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("adoc")
+            && path.file_name().and_then(|s| s.to_str()) != Some("book.adoc")
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// First `#: <file>[:line]` reference, skipping TOC files. Shared by formats.
+pub fn chapter_ref(comments: &[String], toc_files: &[&str]) -> Option<(String, usize)> {
+    for c in comments {
+        let Some(rest) = c.strip_prefix("#: ") else { continue };
+        for token in rest.split_whitespace() {
+            let (file, line) = match token.rsplit_once(':') {
+                Some((f, l)) if l.chars().all(|ch| ch.is_ascii_digit()) => {
+                    (f, l.parse().unwrap_or(0))
+                }
+                _ => (token, 0),
+            };
+            let name = Path::new(file).file_name()?.to_string_lossy().into_owned();
+            if toc_files.contains(&name.as_str()) {
+                continue;
+            }
+            let slug = Path::new(&name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or(name);
+            return Some((slug, line));
+        }
+    }
+    None
+}
+
+pub fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>, envs: &[(&str, &str)]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().map_err(|e| format!("failed to run {program}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{program} failed ({}):\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chapter_ref_parses_line_numbers_and_skips_toc() {
+        let c = vec!["#: ch01.adoc:12 ch01.adoc:14".to_string()];
+        assert_eq!(chapter_ref(&c, &["SUMMARY.md"]), Some(("ch01".into(), 12)));
+        let toc = vec!["#: book.adoc:3".to_string()];
+        assert_eq!(chapter_ref(&toc, &["book.adoc"]), None);
+    }
+}
