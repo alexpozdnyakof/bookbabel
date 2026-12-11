@@ -13,6 +13,9 @@ serde_json = { version = "1" }
 dotenvy = "0.15"
 regex = "1"
 toml = "0.8"
+lopdf = { version = "0.48", default-features = false }
+indexmap = "2"
+quick-xml = "0.42"
 
 [profile.release]
 lto = true

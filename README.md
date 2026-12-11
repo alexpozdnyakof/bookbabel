@@ -17,6 +17,12 @@ for about $40 in API credits.</p>
   and AsciiDoc (via `po4a` + `asciidoctor`) share the same translation,
   glossary and voice pipelines. Your source tree stays untouched, so you can
   merge upstream changes forever without conflicts.
+- **PDF import (`bookbabel import`)**: turns a born-digital PDF into a clean
+  mdBook project using Poppler's font/coordinate data and PDF bookmarks.
+  Monospace fonts become fenced code blocks (with listing line numbers
+  stripped and indentation kept), running headers/footers and hyphenation
+  are cleaned deterministically, and an optional `--llm-cleanup` pass fixes
+  code languages, tables and diagrams. Scanned PDFs need OCR first.
 - **Structural validation without an LLM**: every translated segment must
   contain the exact same format-specific protected tokens (code spans,
   `{name}`, `%s`, URLs, AsciiDoc `<<cross-refs>>`) as the source. Mismatches
@@ -81,6 +87,28 @@ bookbabel translate --src /path/to/book --po po/zh.po --lang Chinese \
 # 5. build the translated static site
 bookbabel build --src /path/to/book --po-dir po --lang zh --out book/zh
 ```
+
+### Importing a PDF
+
+For books that only exist as a born-digital PDF, `bookbabel import` scaffolds
+an mdBook project you can review in git before translating (requires Poppler:
+`brew install poppler` or `apt install poppler-utils`):
+
+```sh
+# quick test on a page range, deterministic cleanup only (free, offline)
+bookbabel import --from book.pdf --out ./my-book --pages 20-60
+
+# full import with LLM cleanup of code blocks, tables and diagrams
+bookbabel import --from book.pdf --out ./my-book --extract-images \
+    --llm-cleanup --model grok-4.6 --base-url https://api.x.ai/v1 \
+    --reasoning-effort low
+
+bookbabel extract --src ./my-book --out ./my-book/po/messages.pot
+```
+
+Only import books whose license permits derivative translations. PDF import is
+one-way: unlike mdBook/AsciiDoc sources, a PDF cannot be diffed against a
+moving upstream automatically.
 
 ## Glossary generation
 
@@ -167,6 +195,15 @@ bookbabel translate --po po/zh.po --lang Chinese --estimate
 ## Options
 
 ```
+bookbabel import
+  --from <PDF>              source born-digital PDF (required)
+  --out <DIR>               output mdBook project directory (required, must be empty)
+  --title <TITLE>           book title [default: PDF metadata title or file name]
+  --pages <FROM-TO>         only import a page range (for quick tests)
+  --limit <N>               max chapters to import [default: 0 = all]
+  --extract-images          copy extracted images into src/images/
+  --llm-cleanup             clean up paragraphs, code fences and tables via the LLM
+
 bookbabel extract
   --src <DIR>               book source directory [default: .]
   --out <FILE>              output POT file [default: po/messages.pot]

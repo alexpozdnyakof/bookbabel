@@ -1,6 +1,7 @@
 mod extract;
 mod format;
 mod glossary;
+mod import;
 mod po;
 mod translator;
 mod tts;
@@ -33,6 +34,8 @@ enum Cmd {
     Glossary(GlossaryArgs),
     /// Generate an audiobook from a PO/POT catalog (TTS + code narration)
     Voice(VoiceArgs),
+    /// Import a born-digital PDF into a new mdBook project (requires Poppler)
+    Import(ImportArgs),
 }
 
 #[derive(ClapArgs)]
@@ -82,6 +85,40 @@ struct BuildArgs {
     /// Book format: auto-detected from book.toml or *.adoc
     #[arg(long, default_value = "auto", value_name = "auto|mdbook|asciidoc")]
     format: String,
+}
+
+#[derive(ClapArgs)]
+struct ImportArgs {
+    /// Path to the source PDF file
+    #[arg(long = "from")]
+    pdf: String,
+
+    /// Output directory for the new mdBook project
+    #[arg(long)]
+    out: String,
+
+    /// Book title (defaults to PDF metadata title or file name)
+    #[arg(long)]
+    title: Option<String>,
+
+    /// Only import a page range, e.g. "20-60" (for quick tests)
+    #[arg(long, value_name = "FROM-TO")]
+    pages: Option<String>,
+
+    /// Import at most N chapters
+    #[arg(long, default_value_t = 0)]
+    limit: usize,
+
+    /// Copy extracted images into src/images/ and reference them in Markdown
+    #[arg(long)]
+    extract_images: bool,
+
+    /// Clean up paragraphs, code fences and tables via the LLM
+    #[arg(long)]
+    llm_cleanup: bool,
+
+    #[command(flatten)]
+    api: ApiArgs,
 }
 
 #[derive(ClapArgs)]
@@ -969,6 +1006,70 @@ fn run_voice(mut args: VoiceArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_import(mut args: ImportArgs) -> ExitCode {
+    let parsed_pages: Option<Result<(u32, u32), String>> = args.pages.as_deref().map(|s| {
+        let (a, b) = s.split_once('-').ok_or_else(|| format!("bad --pages {s:?}, expected FROM-TO"))?;
+        Ok((
+            a.trim().parse::<u32>().map_err(|_| format!("bad start page in {s:?}"))?,
+            b.trim().parse::<u32>().map_err(|_| format!("bad end page in {s:?}"))?,
+        ))
+    });
+    let pages = match parsed_pages {
+        Some(Ok(r)) => Some(r),
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+        None => None,
+    };
+
+    let llm_client = if args.llm_cleanup {
+        match resolve_api(&mut args.api) {
+            Ok(key) => Some(translator::Client::new(
+                &args.api.base_url,
+                &key,
+                &args.api.model,
+                args.api.reasoning_effort.clone(),
+            )),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let opts = import::Options {
+        pdf: args.pdf.clone().into(),
+        out: args.out.clone().into(),
+        title: args.title,
+        pages,
+        limit: args.limit,
+        extract_images: args.extract_images,
+        llm_cleanup: args.llm_cleanup,
+    };
+
+    match import::run(&opts, llm_client.as_ref()) {
+        Ok(summary) => {
+            println!(
+                "Imported {} chapters ({} pages, {} images) into {} (~{} LLM tokens)",
+                summary.chapters,
+                summary.pages,
+                summary.images,
+                args.out,
+                summary.llm_tokens
+            );
+            println!("Next: bookbabel extract --src {}", args.out);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     dotenvy::dotenv().ok();
     match Cli::parse().cmd {
@@ -977,5 +1078,6 @@ fn main() -> ExitCode {
         Cmd::Translate(args) => run_translate(args),
         Cmd::Glossary(args) => run_glossary(args),
         Cmd::Voice(args) => run_voice(args),
+        Cmd::Import(args) => run_import(args),
     }
 }
