@@ -232,6 +232,22 @@ pub fn parse(text: &str) -> Result<Catalog, String> {
     Ok(Catalog { entries, header })
 }
 
+/// `msgfmt` requires translated entries to keep the same leading/trailing
+/// newlines as `msgid`; LLM responses are usually trimmed.
+fn normalize_newlines(msgid: &str, msgstr: &str) -> String {
+    if msgstr.is_empty() {
+        return String::new();
+    }
+    let mut s = msgstr.to_string();
+    if msgid.starts_with('\n') && !s.starts_with('\n') {
+        s.insert(0, '\n');
+    }
+    if msgid.ends_with('\n') && !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
 pub fn save(cat: &Catalog) -> String {
     let mut out = String::new();
     if !cat.header.is_empty() {
@@ -243,7 +259,8 @@ pub fn save(cat: &Catalog) -> String {
             out.push('\n');
         }
         out.push_str(&po_string("msgid", &e.msgid));
-        out.push_str(&po_string("msgstr", &e.msgstr));
+        let msgstr = normalize_newlines(&e.msgid, &e.msgstr);
+        out.push_str(&po_string("msgstr", &msgstr));
         out.push('\n');
     }
     out
@@ -286,6 +303,15 @@ mod tests {
         assert_eq!(cat.entries.len(), 1);
         assert_eq!(cat.entries[0].msgid, "line1\nquote \" x");
         assert_eq!(cat.entries[0].msgstr, "перевод\nдве строки");
+    }
+
+    #[test]
+    fn save_normalizes_trailing_newlines() {
+        let cat = parse("msgid \"\"\nmsgstr \"\"\n\"Language: ru\\n\"\n\nmsgid \"<ul>\\n\"\n\"</ul>\\n\"\nmsgstr \"<ul>\\n\"\n\"</ul>\"\n").unwrap();
+        let saved = save(&cat);
+        assert!(saved.contains("\"</ul>\\n\"\n"));
+        let reparsed = parse(&saved).unwrap();
+        assert_eq!(reparsed.entries[0].msgstr, "<ul>\n</ul>\n");
     }
 
     #[test]

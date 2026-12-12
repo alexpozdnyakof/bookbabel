@@ -51,6 +51,7 @@ impl BookFormat for Asciidoc {
             return Err(format!("missing catalog {}", po_file.display()));
         }
         let abs_out = absolutize(out);
+        std::fs::create_dir_all(&abs_out).map_err(|e| format!("cannot create {}: {e}", abs_out.display()))?;
         let staging = std::env::temp_dir().join(format!(
             "bookbabel-adoc-{}-{lang}",
             std::process::id()
@@ -74,8 +75,9 @@ impl BookFormat for Asciidoc {
                 target.display()
             ));
         }
+        let abs_src = absolutize(src);
         for sub in ["images", "code", "theme", "draft_images", "snippets"] {
-            let from = src.join(sub);
+            let from = abs_src.join(sub);
             for base in [&staging, &abs_out] {
                 let to = base.join(sub);
                 if from.is_dir() && !to.exists() {
@@ -136,7 +138,7 @@ impl BookFormat for Asciidoc {
 
     fn strip_non_prose(&self, text: &str) -> String {
         let re = Regex::new(
-            r"https?://\S+|<<[^>]+>>|`[^`]*`|image::[^\[]*\[[^\]]*\]|\{\w+\}|<[^>]+>",
+            r"\(\(\([^)]*\)\)\)|https?://\S+|<<[^>]+>>|`[^`]*`|image::[^\[]*\[[^\]]*\]|\{\w+\}|<[^>]+>",
         )
         .unwrap();
         re.replace_all(text, " ").to_string()
@@ -293,6 +295,8 @@ pub fn scan_code_blocks(content: &str) -> Vec<(usize, String)> {
 /// AsciiDoc -> speakable prose. Deterministic, no LLM.
 pub fn to_speech(adoc: &str) -> String {
     let mut s = adoc.to_string();
+    let index = Regex::new(r"\(\(\([^)]*\)\)\)").unwrap();
+    s = index.replace_all(&s, "").to_string();
     // cross-references <<id>> or <<id,text>>
     let xref = Regex::new(r"<<[^>,]+,\s*([^>]+)>>|<<[^>]+>>").unwrap();
     s = xref.replace_all(&s, "$1").to_string();
@@ -323,11 +327,8 @@ fn chapter_title(adoc_path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(adoc_path).ok()?;
     for line in text.lines() {
         let t = line.trim();
-        if t.starts_with('=') || t.starts_with('[') && t.contains("NOTE") {
-            continue;
-        }
-        if !t.is_empty() && !t.starts_with('[') && !t.starts_with("//") {
-            return Some(t.trim_matches('"').chars().take(70).collect());
+        if let Some(rest) = t.strip_prefix("== ") {
+            return Some(rest.trim_matches('"').chars().take(70).collect());
         }
     }
     None

@@ -6,6 +6,7 @@ pub mod mdbook;
 
 use crate::po::Catalog;
 use crate::voice::{Chapter, CodeMode};
+use regex::Regex;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +102,8 @@ fn detect(src: &Path) -> Result<FormatKind, String> {
     }
 }
 
-/// All translatable AsciiDoc files, in reading order (preface, ch01.., appendices).
+/// All translatable AsciiDoc files, in reading order (`book.adoc` include
+/// order when present, otherwise sorted `*.adoc` files).
 pub fn find_adoc(src: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     let rd = std::fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
@@ -114,6 +116,20 @@ pub fn find_adoc(src: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     files.sort();
+
+    let master = src.join("book.adoc");
+    if let Ok(content) = std::fs::read_to_string(&master) {
+        let inc_re = Regex::new(r"(?m)^include::([^\[\s]+\.adoc)\[").unwrap();
+        let mut ordered = Vec::new();
+        for cap in inc_re.captures_iter(&content) {
+            let name = &cap[1];
+            if let Some(pos) = files.iter().position(|p| p.file_name().map(|n| n == std::ffi::OsStr::new(name)).unwrap_or(false)) {
+                ordered.push(files.remove(pos));
+            }
+        }
+        ordered.extend(files);
+        return Ok(ordered);
+    }
     Ok(files)
 }
 
@@ -172,5 +188,20 @@ mod tests {
         assert_eq!(chapter_ref(&c, &["SUMMARY.md"]), Some(("ch01".into(), 12)));
         let toc = vec!["#: book.adoc:3".to_string()];
         assert_eq!(chapter_ref(&toc, &["book.adoc"]), None);
+    }
+
+    #[test]
+    fn find_adoc_follows_book_adoc_include_order() {
+        let dir = std::env::temp_dir().join(format!("bb-adoc-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["book.adoc", "appa.adoc", "ch01.adoc", "preface.adoc"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        std::fs::write(dir.join("book.adoc"), "include::preface.adoc[]\ninclude::ch01.adoc[]\ninclude::appa.adoc[]\n").unwrap();
+        let files = find_adoc(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<_> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["preface.adoc", "ch01.adoc", "appa.adoc"]);
     }
 }
