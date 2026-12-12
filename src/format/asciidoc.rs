@@ -114,7 +114,7 @@ impl BookFormat for Asciidoc {
             let title = chapter_title(&adoc_path).unwrap_or_else(|| stem.to_string());
             toc.push((format!("{stem}.html"), title));
         }
-        let shell_res = write_site_shell(&abs_out, &toc);
+        let shell_res = write_site_shell(&abs_out, &toc, lang, src);
         let _ = std::fs::remove_dir_all(&staging);
         shell_res
     }
@@ -328,38 +328,68 @@ fn chapter_title(adoc_path: &Path) -> Option<String> {
     for line in text.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("== ") {
-            return Some(rest.trim_matches('"').chars().take(70).collect());
+            return Some(clean_inline_adoc(rest).chars().take(80).collect());
         }
     }
     None
 }
 
-fn write_site_shell(out: &Path, toc: &[(String, String)]) -> Result<(), String> {
-    let mut nav = String::from("<nav><strong>BookBabel</strong><ol>\n");
-    for (href, title) in toc {
-        nav.push_str(&format!("<li><a href=\"{href}\">{}</a></li>\n", html_escape(title)));
+fn clean_inline_adoc(s: &str) -> String {
+    let role = Regex::new(r"\[[^\]]*\]#([^#]+)#").unwrap();
+    let s = role.replace_all(s, "$1");
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c != '*' && c != '_' && c != '`' {
+            out.push(c);
+        }
+    }
+    out.trim_matches('"').trim().to_string()
+}
+
+fn book_title(src: &Path) -> String {
+    std::fs::read_to_string(src.join("book.adoc"))
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("= ").map(clean_inline_adoc))
+        })
+        .unwrap_or_else(|| "Book".into())
+}
+
+fn write_site_shell(out: &Path, toc: &[(String, String)], lang: &str, src: &Path) -> Result<(), String> {
+    let title = book_title(src);
+    let (prev_lbl, toc_lbl, next_lbl) = match lang {
+        "ru" => ("← Назад", "Содержание", "Вперёд →"),
+        _ => ("← Prev", "Contents", "Next →"),
+    };
+    let mut nav = format!("<nav><strong>{}</strong><ol>\n", html_escape(&title));
+    for (href, chapter) in toc {
+        nav.push_str(&format!("<li><a href=\"{href}\">{}</a></li>\n", html_escape(chapter)));
     }
     nav.push_str("</ol></nav>\n");
     let index = format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>Book</title><style>{}</style></head><body>{}</body></html>",
-        SITE_CSS, nav
+         <title>{}</title><style>{}</style></head><body>{}</body></html>",
+        html_escape(&title), SITE_CSS, nav
     );
     std::fs::write(out.join("index.html"), index).map_err(|e| e.to_string())?;
 
+    let lang_attr = format!("<html lang=\"{lang}\">");
     for (idx, (href, _)) in toc.iter().enumerate() {
         let path = out.join(href);
         let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let prev = idx.checked_sub(1).map(|i| format!("<a href=\"{}\">← Prev</a>", toc[i].0)).unwrap_or_default();
-        let next = toc.get(idx + 1).map(|(h, _)| format!("<a href=\"{h}\">Next →</a>")).unwrap_or_default();
-        let pager = format!("<div class=\"pager\">{prev} · <a href=\"index.html\">Contents</a> · {next}</div>");
+        let prev = idx.checked_sub(1).map(|i| format!("<a href=\"{}\">{prev_lbl}</a>", toc[i].0)).unwrap_or_default();
+        let next = toc.get(idx + 1).map(|(h, _)| format!("<a href=\"{h}\">{next_lbl}</a>")).unwrap_or_default();
+        let pager = format!("<div class=\"pager\">{prev} · <a href=\"index.html\">{toc_lbl}</a> · {next}</div>");
         let page = if let Some(pos) = raw.find("<body>") {
             format!("{}<body>\n{}{}<main class=\"book\">{}</main>\n</body>{}",
                 &raw[..pos], &raw[pos..pos + 6], pager, &raw[pos + 6..raw.rfind("</body>").unwrap_or(raw.len())], pager)
         } else {
             raw
         };
+        let page = page.replacen("<html lang=\"en\">", &lang_attr, 1);
         std::fs::write(&path, page).map_err(|e| e.to_string())?;
     }
     Ok(())
