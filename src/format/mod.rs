@@ -167,13 +167,13 @@ pub fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>, envs: &[(&str, 
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| format!("failed to run {program}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{program} failed ({}):\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let status = cmd
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    if !status.success() {
+        return Err(format!("{program} failed ({status})"));
     }
     Ok(())
 }
