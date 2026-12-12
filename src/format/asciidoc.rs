@@ -90,7 +90,7 @@ impl BookFormat for Asciidoc {
         let cfg_path = staging.join("po4a.conf");
         std::fs::write(&cfg_path, cfg).map_err(|e| e.to_string())?;
         let cfg_str = cfg_path.to_string_lossy().into_owned();
-        let po4a_res = run_cmd("po4a", &["-k", "0", "--no-update", &cfg_str], Some(&staging), &[]);
+        let po4a_res = run_cmd("po4a", &["--verbose", "-k", "0", "--no-update", &cfg_str], Some(&staging), &[]);
         if let Err(e) = po4a_res {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
