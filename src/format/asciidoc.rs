@@ -67,8 +67,6 @@ impl BookFormat for Asciidoc {
         for f in &files {
             let name = f.file_name().ok_or("bad filename")?.to_string_lossy();
             std::fs::copy(f, staging.join(&*name)).map_err(|e| e.to_string())?;
-            // pre-seed with the English master so 0%-translated chapters still exist
-            std::fs::copy(f, abs_out.join(&*name)).map_err(|e| e.to_string())?;
             let target = abs_out.join(&*name);
             cfg.push_str(&format!(
                 "[type: book] {name} {lang}:{}\n",
@@ -76,7 +74,7 @@ impl BookFormat for Asciidoc {
             ));
         }
         let abs_src = absolutize(src);
-        for sub in ["images", "code", "theme", "draft_images", "snippets"] {
+        for sub in ["images", "code", "theme", "draft_images", "snippets", "meta"] {
             let from = abs_src.join(sub);
             for base in [&staging, &abs_out] {
                 let to = base.join(sub);
@@ -90,10 +88,18 @@ impl BookFormat for Asciidoc {
         let cfg_path = staging.join("po4a.conf");
         std::fs::write(&cfg_path, cfg).map_err(|e| e.to_string())?;
         let cfg_str = cfg_path.to_string_lossy().into_owned();
-        let po4a_res = run_cmd("po4a", &["--verbose", "-k", "0", "--no-update", &cfg_str], Some(&staging), &[]);
+        let po4a_res = run_cmd("po4a", &["-k", "0", "--no-update", &cfg_str], Some(&staging), &[]);
         if let Err(e) = po4a_res {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
+        }
+        // fall back to the English master only where po4a produced nothing
+        for f in &files {
+            let name = f.file_name().ok_or("bad filename")?.to_string_lossy();
+            let target = abs_out.join(&*name);
+            if !target.exists() {
+                std::fs::copy(f, &target).map_err(|e| e.to_string())?;
+            }
         }
 
         let mut toc = Vec::new();
