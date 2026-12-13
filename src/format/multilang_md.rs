@@ -56,7 +56,10 @@ impl BookFormat for MultilangMd {
             return Err(format!("missing catalog {}", po_file.display()));
         }
         let (staging, _) = prepare_staging(src, lang, po_dir)?;
-        let res = Mdbook.render(&staging, po_dir, lang, out);
+        let mut res = Mdbook.render(&staging, po_dir, lang, out);
+        if res.is_ok() {
+            res = enable_inline_math(&staging, out);
+        }
         let _ = std::fs::remove_dir_all(&staging);
         res
     }
@@ -121,6 +124,152 @@ fn strip_inline_math(text: &str) -> String {
     out.push_str(&text[last..]);
     let spaces = Regex::new(r"[ \t]{2,}").unwrap();
     spaces.replace_all(&out, " ").into_owned()
+}
+
+const MATHJAX_CONFIG: &str = r#"<script type="text/x-mathjax-config">
+MathJax.Hub.Config({
+  tex2jax: {
+    inlineMath: [['$', '$'], ['\\(', '\\)']],
+    displayMath: [['$$', '$$'], ['\\[', '\\]']],
+    processEscapes: true
+  }
+});
+</script>
+"#;
+
+fn enable_inline_math(staging: &Path, out: &Path) -> Result<(), String> {
+    let rd = std::fs::read_dir(out).map_err(|e| e.to_string())?;
+    for entry in rd {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("html") {
+            continue;
+        }
+        let mut html = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if let Ok(md) = std::fs::read_to_string(staging.join("src").join(format!("{stem}.md"))) {
+                html = repair_math_html(&html, &extract_md_math(&md));
+            }
+        }
+        if !html.contains("text/x-mathjax-config") {
+            if let Some(pos) = html.find("<!-- MathJax -->").or_else(|| html.find("</head>")) {
+                let mut updated = String::with_capacity(html.len() + MATHJAX_CONFIG.len());
+                updated.push_str(&html[..pos]);
+                updated.push_str(MATHJAX_CONFIG);
+                updated.push_str(&html[pos..]);
+                html = updated;
+            }
+        }
+        std::fs::write(&path, html).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Extract `$...$` and `$$...$$` spans from Markdown, skipping code blocks
+/// and inline code spans. Returns `(latex, is_display)`.
+fn extract_md_math(md: &str) -> Vec<(String, bool)> {
+    let fenced = Regex::new(r"(?s)```.*?```|`[^`]*`").unwrap();
+    let masked = fenced.replace_all(md, " ");
+    let display = Regex::new(r"(?s)\$\$(.+?)\$\$").unwrap();
+    let inline = Regex::new(r"\$([^\s$](?:[^$\n]*?[^\s$])?)\$").unwrap();
+    let mut spans: Vec<(usize, usize, String, bool)> = Vec::new();
+    for cap in display.captures_iter(&masked) {
+        let m = cap.get(0).unwrap();
+        spans.push((m.start(), m.end(), cap[1].to_string(), true));
+    }
+    for cap in inline.captures_iter(&masked) {
+        let m = cap.get(0).unwrap();
+        if spans.iter().any(|(s, e, _, _)| m.start() >= *s && m.end() <= *e) {
+            continue;
+        }
+        if !masked.as_bytes().get(m.end()).is_some_and(|b| b.is_ascii_digit()) {
+            spans.push((m.start(), m.end(), cap[1].to_string(), false));
+        }
+    }
+    spans.sort_by_key(|(s, _, _, _)| *s);
+    spans.into_iter().map(|(_, _, tex, d)| (tex, d)).collect()
+}
+
+fn norm_math(s: &str) -> String {
+    let tags = Regex::new(r"</?(?:em|strong)>").unwrap();
+    let s = tags.replace_all(s, "");
+    s.chars().filter(|c| *c != '_' && *c != '*').collect()
+}
+
+/// mdBook 0.4.x's CommonMark parser turns `_` inside `$...$` into `<em>`,
+/// eating underscores before MathJax runs. Restore the exact LaTeX from the
+/// source Markdown as `\(...\)` / `\[...\]` spans.
+fn repair_math_html(html: &str, spans: &[(String, bool)]) -> String {
+    if spans.is_empty() {
+        return html.to_string();
+    }
+    let skip_re = Regex::new(
+        r"(?is)<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>",
+    )
+    .unwrap();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0;
+    let mut span_idx = 0;
+
+    for sk in skip_re.find_iter(html) {
+        out.push_str(&repair_math_segment(&html[cursor..sk.start()], spans, &mut span_idx));
+        out.push_str(sk.as_str());
+        cursor = sk.end();
+    }
+    out.push_str(&repair_math_segment(&html[cursor..], spans, &mut span_idx));
+    out
+}
+
+fn repair_math_segment(seg: &str, spans: &[(String, bool)], idx: &mut usize) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let mut pos = 0;
+    while pos < seg.len() {
+        let Some(rel) = seg[pos..].find('$') else {
+            out.push_str(&seg[pos..]);
+            break;
+        };
+        let start = pos + rel;
+        out.push_str(&seg[pos..start]);
+        if *idx >= spans.len() {
+            out.push_str(&seg[start..]);
+            break;
+        }
+        let (ref_tex, is_display) = &spans[*idx];
+        let search_from = if seg[start..].starts_with("$$") { start + 2 } else { start + 1 };
+        let close_pat = if *is_display { "$$" } else { "$" };
+        let mut found = None;
+        let mut scan = search_from;
+        while let Some(end_rel) = seg[scan..].find(close_pat) {
+            let end = scan + end_rel;
+            let cand = &seg[start..end + close_pat.len()];
+            if norm_math(cand) == norm_math(&format!(
+                "{}{}{}",
+                if *is_display { "$$" } else { "$" },
+                ref_tex,
+                if *is_display { "$$" } else { "$" }
+            )) {
+                found = Some(end + close_pat.len());
+                break;
+            }
+            scan = end + 1;
+        }
+        if let Some(end) = found {
+            let escaped = ref_tex
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            if *is_display {
+                out.push_str(&format!("<span class=\"math\">\\[{escaped}\\]</span>"));
+            } else {
+                out.push_str(&format!("<span class=\"math\">\\({escaped}\\)</span>"));
+            }
+            *idx += 1;
+            pos = end;
+        } else {
+            out.push('$');
+            pos = start + 1;
+        }
+    }
+    out
 }
 
 pub fn discover(src: &Path, lang: &str) -> Result<Vec<ChapterSpec>, String> {
@@ -461,6 +610,18 @@ mod tests {
             vec!["p-vs-np", "schwartz-zippel-lemma", "pedersen-commitment", "pedersen-polynomial-commitment"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repairs_commonmark_emphasis_inside_math() {
+        let md = "Point $[x]_1\\bullet[x]_2$ in $\\mathbb{G}_{12}$ and `code $a_b$`.";
+        let spans = extract_md_math(md);
+        assert_eq!(spans.len(), 2);
+        let html = "<p>Point $[x]_1\\bullet[x]<em>2$ in $\\mathbb{G}</em>{12}$ and <code>code $a_b$</code>.</p>";
+        let fixed = repair_math_html(html, &spans);
+        assert!(fixed.contains(r#"<span class="math">\([x]_1\bullet[x]_2\)</span>"#));
+        assert!(fixed.contains(r#"<span class="math">\(\mathbb{G}_{12}\)</span>"#));
+        assert!(fixed.contains("<code>code $a_b$</code>"));
     }
 
     #[test]
