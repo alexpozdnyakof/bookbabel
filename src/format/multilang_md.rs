@@ -190,9 +190,19 @@ fn extract_md_math(md: &str) -> Vec<(String, bool)> {
 }
 
 fn norm_math(s: &str) -> String {
-    let tags = Regex::new(r"</?(?:em|strong)>").unwrap();
+    static TAGS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static WS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let tags = TAGS.get_or_init(|| Regex::new(r"</?(?:em|strong)>").unwrap());
+    let ws = WS.get_or_init(|| Regex::new(r"\s+").unwrap());
     let s = tags.replace_all(s, "");
-    s.chars().filter(|c| *c != '_' && *c != '*').collect()
+    let decoded = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let stripped: String = decoded.chars().filter(|c| *c != '_' && *c != '*').collect();
+    ws.replace_all(&stripped, " ").trim().to_string()
 }
 
 /// mdBook 0.4.x's CommonMark parser turns `_` inside `$...$` into `<em>`,
@@ -202,6 +212,13 @@ fn repair_math_html(html: &str, spans: &[(String, bool)]) -> String {
     if spans.is_empty() {
         return html.to_string();
     }
+    let expected: Vec<String> = spans
+        .iter()
+        .map(|(tex, d)| {
+            let delim = if *d { "$$" } else { "$" };
+            norm_math(&format!("{delim}{tex}{delim}"))
+        })
+        .collect();
     let skip_re = Regex::new(
         r"(?is)<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>",
     )
@@ -211,15 +228,20 @@ fn repair_math_html(html: &str, spans: &[(String, bool)]) -> String {
     let mut span_idx = 0;
 
     for sk in skip_re.find_iter(html) {
-        out.push_str(&repair_math_segment(&html[cursor..sk.start()], spans, &mut span_idx));
+        out.push_str(&repair_math_segment(&html[cursor..sk.start()], spans, &expected, &mut span_idx));
         out.push_str(sk.as_str());
         cursor = sk.end();
     }
-    out.push_str(&repair_math_segment(&html[cursor..], spans, &mut span_idx));
+    out.push_str(&repair_math_segment(&html[cursor..], spans, &expected, &mut span_idx));
     out
 }
 
-fn repair_math_segment(seg: &str, spans: &[(String, bool)], idx: &mut usize) -> String {
+fn repair_math_segment(
+    seg: &str,
+    spans: &[(String, bool)],
+    expected: &[String],
+    idx: &mut usize,
+) -> String {
     let mut out = String::with_capacity(seg.len());
     let mut pos = 0;
     while pos < seg.len() {
@@ -238,19 +260,18 @@ fn repair_math_segment(seg: &str, spans: &[(String, bool)], idx: &mut usize) -> 
         let close_pat = if *is_display { "$$" } else { "$" };
         let mut found = None;
         let mut scan = search_from;
-        while let Some(end_rel) = seg[scan..].find(close_pat) {
+        for _ in 0..8 {
+            let Some(end_rel) = seg[scan..].find(close_pat) else { break };
             let end = scan + end_rel;
             let cand = &seg[start..end + close_pat.len()];
-            if norm_math(cand) == norm_math(&format!(
-                "{}{}{}",
-                if *is_display { "$$" } else { "$" },
-                ref_tex,
-                if *is_display { "$$" } else { "$" }
-            )) {
+            if norm_math(cand) == expected[*idx] {
                 found = Some(end + close_pat.len());
                 break;
             }
             scan = end + 1;
+        }
+        if found.is_none() {
+            *idx += 1;
         }
         if let Some(end) = found {
             let escaped = ref_tex
