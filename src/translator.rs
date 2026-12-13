@@ -148,6 +148,7 @@ impl Client {
         system: &str,
         segments: &[&str],
         lang_name: &str,
+        extra_rules: &str,
     ) -> Result<(std::collections::HashMap<usize, String>, usize), String> {
         let items = segments
             .iter()
@@ -155,8 +156,13 @@ impl Client {
             .map(|(i, s)| format!("<seg id={i}>{s}</seg>"))
             .collect::<Vec<_>>()
             .join("\n");
+        let rules = if extra_rules.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nAdditional rules:\n{extra_rules}")
+        };
         let user = format!(
-            "Translate each <seg> to {lang_name}. Output format: one <seg id=N>translation</seg> per line.\n\n{items}"
+            "Translate each <seg> to {lang_name}. Output format: one <seg id=N>translation</seg> per line.{rules}\n\n{items}"
         );
 
         let (content, tokens) = self.chat(system, &user)?;

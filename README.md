@@ -13,8 +13,10 @@ for about $40 in API credits.</p>
 
 ## Why not just "paste the book into ChatGPT"
 
-- **Format adapters over one gettext core**: mdBook (via `mdbook-xgettext`)
-  and AsciiDoc (via `po4a` + `asciidoctor`) share the same translation,
+- **Format adapters over one gettext core**: mdBook (via `mdbook-xgettext`),
+  AsciiDoc (via `po4a` + `asciidoctor`) and multi-language Markdown trees
+  (`content/<slug>/<lang>/<slug>.md` with `table-of-contents.md`, rendered
+  through a synthesized MathJax-enabled mdBook) share the same translation,
   glossary and voice pipelines. Your source tree stays untouched, so you can
   merge upstream changes forever without conflicts.
 - **PDF import (`bookbabel import`)**: turns a born-digital PDF into a clean
@@ -54,8 +56,9 @@ cargo install --path .
 
 ## Quick start
 
-The format is auto-detected (`book.toml` → mdBook, `*.adoc` → AsciiDoc) or
-forced with `--format mdbook|asciidoc`. AsciiDoc mode requires `po4a` and
+The format is auto-detected (`book.toml` → mdBook, `*.adoc` → AsciiDoc,
+`content/<slug>/<lang>/<slug>.md` → multilang-md) or forced with
+`--format mdbook|asciidoc|multilang-md`. AsciiDoc mode requires `po4a` and
 `asciidoctor` on `PATH`.
 
 ```sh

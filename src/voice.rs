@@ -134,6 +134,14 @@ pub fn chapters_from_catalog<F: BookFormat + ?Sized>(
                 }));
                 continue;
             }
+            SpeechBlock::AnnounceFormula => {
+                chapters[ci].items.push(Item::Speak(SpeechItem {
+                    text: "There is a formula here, see the book.".to_string(),
+                    pause_ms: 500,
+                    narrated: false,
+                }));
+                continue;
+            }
             SpeechBlock::Code => {
                 let announce = "There is a code listing here, see the book.".to_string();
                 match code_mode {

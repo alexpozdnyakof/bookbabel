@@ -3,6 +3,7 @@
 
 pub mod asciidoc;
 pub mod mdbook;
+pub mod multilang_md;
 
 use crate::po::Catalog;
 use crate::voice::{Chapter, CodeMode};
@@ -14,6 +15,7 @@ pub enum SpeechBlock {
     Prose,
     Code,
     AnnounceTable,
+    AnnounceFormula,
     Skip,
 }
 
@@ -41,6 +43,12 @@ pub trait BookFormat {
     /// Tokens that must survive LLM translation byte-for-byte.
     fn protected_tokens(&self, text: &str) -> Vec<String>;
 
+    /// Extra format-specific rules appended to the user prompt (keeps the
+    /// cached system prompt stable across formats).
+    fn translator_notes(&self) -> &'static str {
+        ""
+    }
+
     /// Build the ordered voice timeline. Default: group POT entries by their
     /// `#: <file>` reference. Formats whose extractor omits code blocks can
     /// override this to interleave code from the original sources.
@@ -60,6 +68,7 @@ pub enum FormatKind {
     Auto,
     Mdbook,
     Asciidoc,
+    MultilangMd,
 }
 
 impl FormatKind {
@@ -68,7 +77,10 @@ impl FormatKind {
             "auto" => Ok(Self::Auto),
             "mdbook" => Ok(Self::Mdbook),
             "asciidoc" => Ok(Self::Asciidoc),
-            other => Err(format!("bad --format {other:?}, expected auto|mdbook|asciidoc")),
+            "multilang-md" => Ok(Self::MultilangMd),
+            other => Err(format!(
+                "bad --format {other:?}, expected auto|mdbook|asciidoc|multilang-md"
+            )),
         }
     }
 
@@ -80,6 +92,7 @@ impl FormatKind {
         Ok(match kind {
             Self::Mdbook => Box::new(mdbook::Mdbook),
             Self::Asciidoc => Box::new(asciidoc::Asciidoc),
+            Self::MultilangMd => Box::new(multilang_md::MultilangMd),
             Self::Auto => unreachable!(),
         })
     }
@@ -88,15 +101,17 @@ impl FormatKind {
 fn detect(src: &Path) -> Result<FormatKind, String> {
     let has_mdbook = src.join("book.toml").exists();
     let has_asciidoc = find_adoc(src)?.len() > 0;
-    match (has_mdbook, has_asciidoc) {
-        (true, false) => Ok(FormatKind::Mdbook),
-        (false, true) => Ok(FormatKind::Asciidoc),
-        (true, true) => Err(format!(
-            "{} contains both book.toml and .adoc files — pass --format explicitly",
+    let has_mlmd = multilang_md::is_multilang_md(src);
+    match (has_mdbook, has_asciidoc, has_mlmd) {
+        (true, false, false) => Ok(FormatKind::Mdbook),
+        (false, true, false) => Ok(FormatKind::Asciidoc),
+        (false, false, true) => Ok(FormatKind::MultilangMd),
+        (false, false, false) => Err(format!(
+            "cannot detect book format in {} (expected book.toml, .adoc files or content/<slug>/<lang>/<slug>.md)",
             src.display()
         )),
-        (false, false) => Err(format!(
-            "cannot detect book format in {} (expected book.toml or .adoc files)",
+        _ => Err(format!(
+            "{} matches multiple book formats — pass --format explicitly",
             src.display()
         )),
     }

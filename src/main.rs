@@ -503,7 +503,7 @@ fn run_translate(mut args: TranslateArgs) -> ExitCode {
 
         let mut results = None;
         for attempt in 1..=3 {
-            match client.translate_batch(&system, &segments, &args.lang) {
+            match client.translate_batch(&system, &segments, &args.lang, fmt.translator_notes()) {
                 Ok(r) => {
                     results = Some(r);
                     break;
