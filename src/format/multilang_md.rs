@@ -44,7 +44,7 @@ impl BookFormat for MultilangMd {
 
     fn extract(&self, src: &Path, out_pot: &Path) -> Result<(), String> {
         let po_dir = out_pot.parent().unwrap_or_else(|| Path::new("po"));
-        let (staging, _) = prepare_staging(src, "en", po_dir)?;
+        let (staging, _, _) = prepare_staging(src, "en", po_dir)?;
         let res = Mdbook.extract(&staging, out_pot);
         let _ = std::fs::remove_dir_all(&staging);
         res
@@ -55,10 +55,19 @@ impl BookFormat for MultilangMd {
         if !po_file.exists() {
             return Err(format!("missing catalog {}", po_file.display()));
         }
-        let (staging, _) = prepare_staging(src, lang, po_dir)?;
+        let (staging, chapters, spans) = prepare_staging(src, lang, po_dir)?;
         let mut res = Mdbook.render(&staging, po_dir, lang, out);
         if res.is_ok() {
-            res = enable_inline_math(&staging, out);
+            let mut title_aliases = std::collections::HashMap::new();
+            if let Ok(cat) = crate::po::parse(&std::fs::read_to_string(&po_file).map_err(|e| e.to_string())?) {
+                for ch in &chapters {
+                    title_aliases.insert(ch.title.clone(), ch.slug.clone());
+                    if let Some(entry) = cat.entries.iter().find(|e| e.msgid == ch.title && !e.msgstr.trim().is_empty()) {
+                        title_aliases.insert(entry.msgstr.clone(), ch.slug.clone());
+                    }
+                }
+            }
+            res = restore_math_html(out, &spans, &title_aliases);
         }
         let _ = std::fs::remove_dir_all(&staging);
         res
@@ -66,7 +75,9 @@ impl BookFormat for MultilangMd {
 
     fn speech_block(&self, msgid: &str) -> SpeechBlock {
         let t = msgid.trim();
-        if t.len() > 4 && t.starts_with("$$") && t.ends_with("$$") {
+        if (t.len() > 4 && t.starts_with("$$") && t.ends_with("$$"))
+            || Regex::new(r"^BOOKBABELMATH\d+BOOKBABEL$").unwrap().is_match(t)
+        {
             SpeechBlock::AnnounceFormula
         } else {
             Mdbook.speech_block(msgid)
@@ -77,6 +88,7 @@ impl BookFormat for MultilangMd {
         let display = Regex::new(r"(?s)\$\$.*?\$\$").unwrap();
         let s = display.replace_all(text, " ");
         let s = strip_inline_math(&s);
+        let s = Regex::new(r"BOOKBABELMATH\d+BOOKBABEL").unwrap().replace_all(&s, " ");
         Mdbook.speak(&s)
     }
 
@@ -84,6 +96,7 @@ impl BookFormat for MultilangMd {
         let display = Regex::new(r"(?s)\$\$.*?\$\$").unwrap();
         let s = display.replace_all(text, " ");
         let s = strip_inline_math(&s);
+        let s = Regex::new(r"BOOKBABELMATH\d+BOOKBABEL").unwrap().replace_all(&s, " ");
         Mdbook.strip_non_prose(&s)
     }
 
@@ -94,11 +107,17 @@ impl BookFormat for MultilangMd {
         for (start, end) in inline_math_matches(text) {
             toks.push(text[start..end].to_string());
         }
+        toks.extend(
+            Regex::new(r"BOOKBABELMATH\d+BOOKBABEL")
+                .unwrap()
+                .find_iter(text)
+                .map(|m| m.as_str().to_string()),
+        );
         toks
     }
 
     fn translator_notes(&self) -> &'static str {
-        "Preserve every LaTeX formula ($...$ and $$...$$) byte-for-byte, including \\mathbf, \\mathbb, \\text and subscripts. Do not translate text inside math blocks."
+        "Preserve every LaTeX formula ($...$ and $$...$$) and every BOOKBABELMATH<number>BOOKBABEL placeholder byte-for-byte. Never translate or alter text inside math blocks or math placeholders."
     }
 }
 
@@ -137,18 +156,324 @@ MathJax.Hub.Config({
 </script>
 "#;
 
-fn enable_inline_math(staging: &Path, out: &Path) -> Result<(), String> {
+#[derive(Clone, Debug)]
+pub struct MathSpan {
+    pub tex: String,
+    pub is_display: bool,
+}
+
+fn math_token(idx: usize) -> String {
+    format!("BOOKBABELMATH{idx}BOOKBABEL")
+}
+
+fn is_escaped(bytes: &[u8], pos: usize) -> bool {
+    let mut count = 0;
+    let mut i = pos;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    count % 2 == 1
+}
+
+fn blockquote_prefix(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i] == b'>' {
+        i += 1;
+        if i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+    }
+    &line[..i]
+}
+
+fn bq_space(prefix: &str) -> &'static str {
+    if prefix.ends_with('>') { " " } else { "" }
+}
+
+fn fence_marker(line: &str) -> Option<&'static str> {
+    let t = line.trim_start();
+    if t.starts_with("```") {
+        Some("```")
+    } else if t.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
+}
+
+/// Replace every `$...$` and `$$...$$` span (outside code blocks/spans) with an
+/// alphanumeric placeholder so neither mdBook's CommonMark parser nor
+/// mdbook-gettext can split formulas or eat backslashes and underscores.
+pub fn mask_math(md: &str) -> (String, Vec<MathSpan>) {
+    let mut spans = Vec::new();
+    let mut out = String::with_capacity(md.len());
+    let lines: Vec<&str> = md.split('\n').collect();
+    let mut fence: Option<&'static str> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(marker) = fence {
+            out.push_str(line);
+            if line.trim_start().starts_with(marker) {
+                fence = None;
+            }
+            if i + 1 < lines.len() {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(marker) = fence_marker(line) {
+            fence = Some(marker);
+            out.push_str(line);
+            if i + 1 < lines.len() {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+
+        let prefix = blockquote_prefix(line);
+        let rest = &line[prefix.len()..];
+        let rest_trim = rest.trim_start();
+        let indent = &rest[..rest.len() - rest_trim.len()];
+        if let Some(after_open) = rest_trim.strip_prefix("$$") {
+            let trimmed_end = after_open.trim_end();
+            if let Some(single) = trimmed_end.strip_suffix("$$") {
+                if !single.trim().is_empty() {
+                    let token = math_token(spans.len());
+                    spans.push(MathSpan { tex: single.to_string(), is_display: true });
+                    out.push_str(&format!("{prefix}{}{indent}{token}", bq_space(prefix)));
+                    if i + 1 < lines.len() {
+                        out.push('\n');
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+
+            let mut tex = String::from(after_open);
+            let mut suffix = String::new();
+            let mut closed = false;
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j];
+                let close_prefix = blockquote_prefix(l);
+                let close_rest = &l[close_prefix.len()..];
+                let t = close_rest.trim_end();
+                if let Some(head) = t.strip_suffix("$$") {
+                    if !head.trim().is_empty() {
+                        tex.push('\n');
+                        tex.push_str(head);
+                    }
+                    suffix = close_rest[head.len() + 2..].to_string();
+                    closed = true;
+                    break;
+                }
+                tex.push('\n');
+                tex.push_str(&l[close_prefix.len()..]);
+                j += 1;
+            }
+            if closed {
+                let token = math_token(spans.len());
+                spans.push(MathSpan {
+                    tex: tex.trim_matches('\n').to_string(),
+                    is_display: true,
+                });
+                out.push_str(&format!("{prefix}{}{indent}{token}{suffix}", bq_space(prefix)));
+                if j + 1 < lines.len() {
+                    out.push('\n');
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+
+        let (masked, next_i) = mask_inline_line(&lines, i, &mut spans);
+        out.push_str(&masked);
+        if next_i + 1 < lines.len() {
+            out.push('\n');
+        }
+        i = next_i + 1;
+    }
+
+    (out, spans)
+}
+
+fn find_dollar(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut scan = from;
+    while scan < bytes.len() {
+        if bytes[scan] == b'$' && !is_escaped(bytes, scan) {
+            if !bytes.get(scan + 1).is_some_and(|b| b.is_ascii_digit()) {
+                return Some(scan);
+            }
+        }
+        scan += 1;
+    }
+    None
+}
+
+fn mask_inline_line(lines: &[&str], idx: usize, spans: &mut Vec<MathSpan>) -> (String, usize) {
+    let line = lines[idx];
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            let mut scan = i;
+            let mut close_end = None;
+            while scan < bytes.len() {
+                if bytes[scan] == b'`' {
+                    let cs = scan;
+                    while scan < bytes.len() && bytes[scan] == b'`' {
+                        scan += 1;
+                    }
+                    if scan - cs == ticks {
+                        close_end = Some(scan);
+                        break;
+                    }
+                } else {
+                    scan += 1;
+                }
+            }
+            let end = close_end.unwrap_or(bytes.len());
+            out.push_str(&line[start..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'$' && !is_escaped(bytes, i) {
+            if bytes.get(i + 1) == Some(&b'$') {
+                let mut scan = i + 2;
+                let mut close = None;
+                while scan + 1 < bytes.len() {
+                    if bytes[scan] == b'$' && bytes[scan + 1] == b'$' && !is_escaped(bytes, scan) {
+                        close = Some(scan);
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some(end) = close {
+                    let inner = &line[i + 2..end];
+                    if !inner.trim().is_empty() {
+                        let token = math_token(spans.len());
+                        spans.push(MathSpan { tex: inner.to_string(), is_display: true });
+                        out.push_str(&token);
+                        i = end + 2;
+                        continue;
+                    }
+                }
+            }
+            if let Some(end) = find_dollar(bytes, i + 1) {
+                let inner = &line[i + 1..end];
+                if !inner.trim().is_empty() {
+                    let token = math_token(spans.len());
+                    spans.push(MathSpan { tex: inner.to_string(), is_display: false });
+                    out.push_str(&token);
+                    i = end + 1;
+                    continue;
+                }
+            } else {
+                let mut tex = String::from(&line[i + 1..]);
+                let mut j = idx + 1;
+                while j < lines.len() {
+                    let next = lines[j];
+                    let nt = next.trim_start();
+                    if nt.is_empty() || fence_marker(next).is_some() || nt.starts_with("$$") || nt.starts_with('#') {
+                        break;
+                    }
+                    if let Some(end) = find_dollar(next.as_bytes(), 0) {
+                        tex.push('\n');
+                        tex.push_str(&next[..end]);
+                        if !tex.trim().is_empty() {
+                            let token = math_token(spans.len());
+                            spans.push(MathSpan { tex, is_display: false });
+                            out.push_str(&token);
+                            let tail = [&next[end + 1..]];
+                            let (rest, _) = mask_inline_line(&tail, 0, spans);
+                            out.push_str(&rest);
+                            return (out, j);
+                        }
+                        break;
+                    }
+                    tex.push('\n');
+                    tex.push_str(next);
+                    j += 1;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, idx)
+}
+
+fn replace_math_tokens(html: &str, spans: &[MathSpan], token_re: &Regex) -> String {
+    token_re
+        .replace_all(html, |cap: &regex::Captures| {
+            let idx: usize = cap[1].parse().unwrap_or(usize::MAX);
+            let Some(span) = spans.get(idx) else { return cap[0].to_string() };
+            let escaped = span.tex.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            if span.is_display {
+                format!("<span class=\"math\">\\[{escaped}\\]</span>")
+            } else {
+                format!("<span class=\"math\">\\({escaped}\\)</span>")
+            }
+        })
+        .into_owned()
+}
+
+fn restore_math_html(
+    out: &Path,
+    spans_by_chapter: &std::collections::HashMap<String, Vec<MathSpan>>,
+    title_aliases: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
     let rd = std::fs::read_dir(out).map_err(|e| e.to_string())?;
+    let token_re = Regex::new(r"BOOKBABELMATH(\d+)BOOKBABEL").unwrap();
+    let page_break = r#"<div style="break-before: page; page-break-before: always;"></div>"#;
+    let h1_re = Regex::new(r"(?s)<h1[^>]*>(.*?)</h1>").unwrap();
+
     for entry in rd {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.extension().and_then(|s| s.to_str()) != Some("html") {
             continue;
         }
         let mut html = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            if let Ok(md) = std::fs::read_to_string(staging.join("src").join(format!("{stem}.md"))) {
-                html = repair_math_html(&html, &extract_md_math(&md));
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(spans) = spans_by_chapter.get(stem) {
+            html = replace_math_tokens(&html, spans, &token_re);
+        } else if stem == "print" && html.contains(page_break) {
+            let parts: Vec<&str> = html.split(page_break).collect();
+            let mut rebuilt = String::with_capacity(html.len());
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    rebuilt.push_str(page_break);
+                }
+                let matched = h1_re
+                    .captures(part)
+                    .map(|c| strip_tags(&c[1]))
+                    .and_then(|title| title_aliases.get(&title))
+                    .and_then(|slug| spans_by_chapter.get(slug));
+                match matched {
+                    Some(spans) => rebuilt.push_str(&replace_math_tokens(part, spans, &token_re)),
+                    None => rebuilt.push_str(part),
+                }
             }
+            html = rebuilt;
         }
         if !html.contains("text/x-mathjax-config") {
             if let Some(pos) = html.find("<!-- MathJax -->").or_else(|| html.find("</head>")) {
@@ -164,133 +489,8 @@ fn enable_inline_math(staging: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Extract `$...$` and `$$...$$` spans from Markdown, skipping code blocks
-/// and inline code spans. Returns `(latex, is_display)`.
-fn extract_md_math(md: &str) -> Vec<(String, bool)> {
-    let fenced = Regex::new(r"(?s)```.*?```|`[^`]*`").unwrap();
-    let masked = fenced.replace_all(md, " ");
-    let display = Regex::new(r"(?s)\$\$(.+?)\$\$").unwrap();
-    let inline = Regex::new(r"\$([^\s$](?:[^$\n]*?[^\s$])?)\$").unwrap();
-    let mut spans: Vec<(usize, usize, String, bool)> = Vec::new();
-    for cap in display.captures_iter(&masked) {
-        let m = cap.get(0).unwrap();
-        spans.push((m.start(), m.end(), cap[1].to_string(), true));
-    }
-    for cap in inline.captures_iter(&masked) {
-        let m = cap.get(0).unwrap();
-        if spans.iter().any(|(s, e, _, _)| m.start() >= *s && m.end() <= *e) {
-            continue;
-        }
-        if !masked.as_bytes().get(m.end()).is_some_and(|b| b.is_ascii_digit()) {
-            spans.push((m.start(), m.end(), cap[1].to_string(), false));
-        }
-    }
-    spans.sort_by_key(|(s, _, _, _)| *s);
-    spans.into_iter().map(|(_, _, tex, d)| (tex, d)).collect()
-}
-
-fn norm_math(s: &str) -> String {
-    static TAGS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static WS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let tags = TAGS.get_or_init(|| Regex::new(r"</?(?:em|strong)>").unwrap());
-    let ws = WS.get_or_init(|| Regex::new(r"\s+").unwrap());
-    let s = tags.replace_all(s, "");
-    let decoded = s
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    let stripped: String = decoded.chars().filter(|c| *c != '_' && *c != '*').collect();
-    ws.replace_all(&stripped, " ").trim().to_string()
-}
-
-/// mdBook 0.4.x's CommonMark parser turns `_` inside `$...$` into `<em>`,
-/// eating underscores before MathJax runs. Restore the exact LaTeX from the
-/// source Markdown as `\(...\)` / `\[...\]` spans.
-fn repair_math_html(html: &str, spans: &[(String, bool)]) -> String {
-    if spans.is_empty() {
-        return html.to_string();
-    }
-    let expected: Vec<String> = spans
-        .iter()
-        .map(|(tex, d)| {
-            let delim = if *d { "$$" } else { "$" };
-            norm_math(&format!("{delim}{tex}{delim}"))
-        })
-        .collect();
-    let skip_re = Regex::new(
-        r"(?is)<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>",
-    )
-    .unwrap();
-    let mut out = String::with_capacity(html.len());
-    let mut cursor = 0;
-    let mut span_idx = 0;
-
-    for sk in skip_re.find_iter(html) {
-        out.push_str(&repair_math_segment(&html[cursor..sk.start()], spans, &expected, &mut span_idx));
-        out.push_str(sk.as_str());
-        cursor = sk.end();
-    }
-    out.push_str(&repair_math_segment(&html[cursor..], spans, &expected, &mut span_idx));
-    out
-}
-
-fn repair_math_segment(
-    seg: &str,
-    spans: &[(String, bool)],
-    expected: &[String],
-    idx: &mut usize,
-) -> String {
-    let mut out = String::with_capacity(seg.len());
-    let mut pos = 0;
-    while pos < seg.len() {
-        let Some(rel) = seg[pos..].find('$') else {
-            out.push_str(&seg[pos..]);
-            break;
-        };
-        let start = pos + rel;
-        out.push_str(&seg[pos..start]);
-        if *idx >= spans.len() {
-            out.push_str(&seg[start..]);
-            break;
-        }
-        let (ref_tex, is_display) = &spans[*idx];
-        let search_from = if seg[start..].starts_with("$$") { start + 2 } else { start + 1 };
-        let close_pat = if *is_display { "$$" } else { "$" };
-        let mut found = None;
-        let mut scan = search_from;
-        for _ in 0..8 {
-            let Some(end_rel) = seg[scan..].find(close_pat) else { break };
-            let end = scan + end_rel;
-            let cand = &seg[start..end + close_pat.len()];
-            if norm_math(cand) == expected[*idx] {
-                found = Some(end + close_pat.len());
-                break;
-            }
-            scan = end + 1;
-        }
-        if found.is_none() {
-            *idx += 1;
-        }
-        if let Some(end) = found {
-            let escaped = ref_tex
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            if *is_display {
-                out.push_str(&format!("<span class=\"math\">\\[{escaped}\\]</span>"));
-            } else {
-                out.push_str(&format!("<span class=\"math\">\\({escaped}\\)</span>"));
-            }
-            *idx += 1;
-            pos = end;
-        } else {
-            out.push('$');
-            pos = start + 1;
-        }
-    }
-    out
+fn strip_tags(s: &str) -> String {
+    Regex::new(r"<[^>]+>").unwrap().replace_all(s, "").trim().to_string()
 }
 
 pub fn discover(src: &Path, lang: &str) -> Result<Vec<ChapterSpec>, String> {
@@ -346,7 +546,11 @@ pub fn discover(src: &Path, lang: &str) -> Result<Vec<ChapterSpec>, String> {
     Ok(chapters)
 }
 
-fn prepare_staging(src: &Path, lang: &str, po_dir: &Path) -> Result<(PathBuf, Vec<ChapterSpec>), String> {
+fn prepare_staging(
+    src: &Path,
+    lang: &str,
+    po_dir: &Path,
+) -> Result<(PathBuf, Vec<ChapterSpec>, std::collections::HashMap<String, Vec<MathSpan>>), String> {
     let chapters = discover(src, lang)?;
     let staging = std::env::temp_dir().join(format!("bookbabel-mlmd-{}-{lang}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
@@ -366,6 +570,7 @@ fn prepare_staging(src: &Path, lang: &str, po_dir: &Path) -> Result<(PathBuf, Ve
 
     let mut summary = String::from("# Summary\n\n[About this edition](README.md)\n");
     let mut current_section: Option<&str> = None;
+    let mut spans_by_chapter = std::collections::HashMap::new();
     for ch in &chapters {
         if current_section != Some(ch.section.as_str()) {
             current_section = Some(&ch.section);
@@ -375,7 +580,9 @@ fn prepare_staging(src: &Path, lang: &str, po_dir: &Path) -> Result<(PathBuf, Ve
         let raw = std::fs::read_to_string(&ch.source).map_err(|e| e.to_string())?;
         let media_re = Regex::new(r"\]\((?:\./)?media/").unwrap();
         let rewritten = media_re.replace_all(&raw, format!("](media/{}/", ch.slug));
-        std::fs::write(src_dir.join(format!("{}.md", ch.slug)), rewritten.as_ref())
+        let (masked, spans) = mask_math(&rewritten);
+        spans_by_chapter.insert(ch.slug.clone(), spans);
+        std::fs::write(src_dir.join(format!("{}.md", ch.slug)), masked)
             .map_err(|e| e.to_string())?;
         if let Some(media) = &ch.media_dir {
             copy_dir(media, &src_dir.join("media").join(&ch.slug))?;
@@ -388,7 +595,7 @@ fn prepare_staging(src: &Path, lang: &str, po_dir: &Path) -> Result<(PathBuf, Ve
     );
     std::fs::write(src_dir.join("README.md"), readme).map_err(|e| e.to_string())?;
 
-    Ok((staging, chapters))
+    Ok((staging, chapters, spans_by_chapter))
 }
 
 fn order_by_toc(toc: &str, chapters: &mut [ChapterSpec]) {
@@ -634,15 +841,24 @@ mod tests {
     }
 
     #[test]
-    fn repairs_commonmark_emphasis_inside_math() {
-        let md = "Point $[x]_1\\bullet[x]_2$ in $\\mathbb{G}_{12}$ and `code $a_b$`.";
-        let spans = extract_md_math(md);
-        assert_eq!(spans.len(), 2);
-        let html = "<p>Point $[x]_1\\bullet[x]<em>2$ in $\\mathbb{G}</em>{12}$ and <code>code $a_b$</code>.</p>";
-        let fixed = repair_math_html(html, &spans);
-        assert!(fixed.contains(r#"<span class="math">\([x]_1\bullet[x]_2\)</span>"#));
-        assert!(fixed.contains(r#"<span class="math">\(\mathbb{G}_{12}\)</span>"#));
-        assert!(fixed.contains("<code>code $a_b$</code>"));
+    fn masks_multiline_matrices_and_adjacent_inline_math() {
+        let md = "Before $[x]_1$ and $a$$b$:\n\n$$\n\\left[ \\begin{array}{cc}\n1 & 2 \\\\\n= 3 & 4\n\\end{array} \\right]\n$$\n\nAfter `code $a_b$`.";
+        let (masked, spans) = mask_math(md);
+        assert_eq!(spans.len(), 4);
+        assert!(!masked.contains("\\begin"));
+        assert_eq!(masked.matches('$').count(), 2);
+        assert!(masked.contains("`code $a_b$`"));
+        assert!(spans[3].tex.contains("\\\\\n= 3"));
+    }
+
+    #[test]
+    fn masks_blockquoted_display_math() {
+        let md = ">$$  \\langle4\\rangle = \\{4, 16\\}\n>$$";
+        let (masked, spans) = mask_math(md);
+        assert_eq!(masked.trim(), "> BOOKBABELMATH0BOOKBABEL");
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].is_display);
+        assert!(spans[0].tex.contains("\\langle4\\rangle"));
     }
 
     #[test]
