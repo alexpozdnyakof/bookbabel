@@ -365,64 +365,304 @@ fn book_title(src: &Path) -> String {
 
 fn write_site_shell(out: &Path, toc: &[(String, String)], lang: &str, src: &Path) -> Result<(), String> {
     let title = book_title(src);
-    let (prev_lbl, toc_lbl, next_lbl) = match lang {
-        "ru" => ("← Назад", "Содержание", "Вперёд →"),
-        _ => ("← Prev", "Contents", "Next →"),
+    let (prev_lbl, toc_lbl, next_lbl, menu_lbl) = match lang {
+        "ru" => ("← Назад", "Содержание", "Вперёд →", "Открыть оглавление"),
+        _ => ("← Prev", "Contents", "Next →", "Open table of contents"),
     };
-    let mut nav = format!("<nav><strong>{}</strong><ol>\n", html_escape(&title));
-    for (href, chapter) in toc {
-        nav.push_str(&format!("<li><a href=\"{href}\">{}</a></li>\n", html_escape(chapter)));
+    let mut labels = std::collections::HashMap::new();
+    let mut anchor_pages = std::collections::HashMap::new();
+    let any_id = Regex::new(r#"\bid="([^"]+)""#).unwrap();
+    for (href, _) in toc {
+        if let Ok(raw) = std::fs::read_to_string(out.join(href)) {
+            collect_anchor_labels(&raw, &mut labels);
+            for cap in any_id.captures_iter(&raw) {
+                anchor_pages.entry(cap[1].to_string()).or_insert_with(|| href.clone());
+            }
+        }
     }
-    nav.push_str("</ol></nav>\n");
-    let index = format!(
-        "<!DOCTYPE html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{}</title><style>{}</style></head><body>{}</body></html>",
-        html_escape(&title), SITE_CSS, nav
-    );
-    std::fs::write(out.join("index.html"), index).map_err(|e| e.to_string())?;
 
-    let lang_attr = format!("<html lang=\"{lang}\">");
+    let render_page = |active: Option<&str>, body: &str, prev: Option<&(String, String)>, next: Option<&(String, String)>| {
+        let mut nav = format!("<aside class=\"sidebar\" id=\"sidebar\"><a class=\"sidebar-title\" href=\"index.html\">{}</a><nav><ol>\n", html_escape(&title));
+        for (href, chapter) in toc {
+            let current = if Some(href.as_str()) == active { " aria-current=\"page\"" } else { "" };
+            nav.push_str(&format!("<li><a href=\"{href}\"{current}>{}</a></li>\n", html_escape(chapter)));
+        }
+        nav.push_str("</ol></nav></aside>\n");
+
+        let pager = build_pager(prev, next, prev_lbl, toc_lbl, next_lbl);
+        let prev_href = prev.map(|p| p.0.as_str()).unwrap_or("");
+        let next_href = next.map(|n| n.0.as_str()).unwrap_or("");
+        let page_title = active
+            .and_then(|a| toc.iter().find(|(h, _)| h == a))
+            .map(|(_, ch)| format!("{} — {}", ch, title))
+            .unwrap_or_else(|| title.clone());
+
+        format!(
+            "<!DOCTYPE html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+             <title>{}</title><style>{SITE_CSS}</style></head><body>\
+             <button class=\"menu-btn\" id=\"menu-btn\" aria-label=\"{menu_lbl}\" aria-controls=\"sidebar\" aria-expanded=\"false\">☰</button>\
+             <div class=\"overlay\" id=\"overlay\"></div>{nav}\
+             <div class=\"content-wrap\"><main class=\"book\">{pager}{body}{pager}</main></div>\
+             <script>window.__prev=\"{prev_href}\";window.__next=\"{next_href}\";</script>\
+             <script>{SITE_JS}</script></body></html>",
+            html_escape(&page_title),
+        )
+    };
+
+    let index_toc = {
+        let mut s = String::from("<div class=\"toc-page\">\n");
+        for (href, chapter) in toc {
+            s.push_str(&format!("<a class=\"toc-card\" href=\"{href}\">{}</a>\n", html_escape(chapter)));
+        }
+        s.push_str("</div>");
+        s
+    };
+    let index_html = render_page(None, &index_toc, None, toc.first());
+    std::fs::write(out.join("index.html"), index_html).map_err(|e| e.to_string())?;
+
     for (idx, (href, _)) in toc.iter().enumerate() {
         let path = out.join(href);
         let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let prev = idx.checked_sub(1).map(|i| format!("<a href=\"{}\">{prev_lbl}</a>", toc[i].0)).unwrap_or_default();
-        let next = toc.get(idx + 1).map(|(h, _)| format!("<a href=\"{h}\">{next_lbl}</a>")).unwrap_or_default();
-        let pager = format!("<div class=\"pager\">{prev} · <a href=\"index.html\">{toc_lbl}</a> · {next}</div>");
-        let page = if let Some(pos) = raw.find("<body>") {
-            format!("{}<body>\n{}{}<main class=\"book\">{}</main>\n</body>{}",
-                &raw[..pos], &raw[pos..pos + 6], pager, &raw[pos + 6..raw.rfind("</body>").unwrap_or(raw.len())], pager)
-        } else {
-            raw
-        };
-        let page = page.replacen("<html lang=\"en\">", &lang_attr, 1);
+        let body = extract_adoc_body(&raw);
+        let body = fix_xrefs(&body, &labels, &anchor_pages);
+        let page = render_page(Some(href), &body, idx.checked_sub(1).map(|i| &toc[i]), toc.get(idx + 1));
         std::fs::write(&path, page).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
+fn build_pager(
+    prev: Option<&(String, String)>,
+    next: Option<&(String, String)>,
+    prev_lbl: &str,
+    toc_lbl: &str,
+    next_lbl: &str,
+) -> String {
+    let prev_html = match prev {
+        Some((href, title)) => format!(
+            "<a class=\"prev\" href=\"{href}\"><span class=\"dir\">{prev_lbl}</span><span class=\"ch\">{}</span></a>",
+            html_escape(title)
+        ),
+        None => "<span class=\"disabled\"></span>".to_string(),
+    };
+    let next_html = match next {
+        Some((href, title)) => format!(
+            "<a class=\"next\" href=\"{href}\"><span class=\"dir\">{next_lbl}</span><span class=\"ch\">{}</span></a>",
+            html_escape(title)
+        ),
+        None => "<span class=\"disabled\"></span>".to_string(),
+    };
+    format!("<div class=\"pager\">{prev_html}<a class=\"toc\" href=\"index.html\">{toc_lbl}</a>{next_html}</div>")
+}
+
+fn strip_html(s: &str) -> String {
+    let tags = Regex::new(r"(?s)<[^>]+>").unwrap();
+    let mut out = tags.replace_all(s, "").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'");
+    out = Regex::new(r"\s+").unwrap().replace_all(&out, " ").trim().to_string();
+    out
+}
+
+fn collect_anchor_labels(html: &str, out: &mut std::collections::HashMap<String, String>) {
+    let heading = Regex::new(r#"(?s)<h[1-6][^>]*\bid="([^"]+)"[^>]*>(.*?)</h[1-6]>"#).unwrap();
+    for cap in heading.captures_iter(html) {
+        let text = strip_html(&cap[2]);
+        if !text.is_empty() {
+            out.entry(cap[1].to_string()).or_insert(text);
+        }
+    }
+    let table = Regex::new(r#"(?s)<table[^>]*\bid="([^"]+)"[^>]*>.*?<caption[^>]*>(.*?)</caption>"#).unwrap();
+    for cap in table.captures_iter(html) {
+        let text = strip_html(&cap[2]);
+        if !text.is_empty() {
+            out.entry(cap[1].to_string()).or_insert(text);
+        }
+    }
+    let block = Regex::new(
+        r#"(?s)<div[^>]*\bid="([^"]+)"[^>]*class="[^"]*(?:sidebarblock|exampleblock|imageblock|listingblock)[^"]*"[^>]*>.*?<div class="title">(.*?)</div>"#,
+    )
+    .unwrap();
+    for cap in block.captures_iter(html) {
+        let text = strip_html(&cap[2]);
+        if !text.is_empty() {
+            out.entry(cap[1].to_string()).or_insert(text);
+        }
+    }
+}
+
+fn fix_xrefs(html: &str, labels: &std::collections::HashMap<String, String>, anchor_pages: &std::collections::HashMap<String, String>) -> String {
+    let local_ids: std::collections::HashSet<String> = Regex::new(r#"\bid="([^"]+)""#)
+        .unwrap()
+        .captures_iter(html)
+        .map(|c| c[1].to_string())
+        .collect();
+    let hash_href = Regex::new(r##"href="#([^"]+)""##).unwrap();
+    let linked = hash_href.replace_all(html, |cap: &regex::Captures| {
+        let id = &cap[1];
+        match anchor_pages.get(id) {
+            Some(page) if !local_ids.contains(id) => format!("href=\"{page}#{id}\""),
+            _ => cap[0].to_string(),
+        }
+    });
+    let xref = Regex::new(r##"(?s)<a([^>]*\bhref="[^"]*#[^"]+"[^>]*)>\[([^\]<]+)\]</a>"##).unwrap();
+    xref.replace_all(&linked, |cap: &regex::Captures| {
+        let id = &cap[2];
+        let label = labels.get(id).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| id.replace('_', " "));
+        format!("<a{}>{}</a>", &cap[1], html_escape(&label))
+    }).into_owned()
+}
+
+fn extract_adoc_body(raw: &str) -> String {
+    if let Some(start_tag) = raw.find("<div id=\"content\">") {
+        let start = start_tag + "<div id=\"content\">".len();
+        let rest = &raw[start..];
+        let end = ["<div id=\"footnotes\">", "<div id=\"footer\">", "</body>"]
+            .iter()
+            .filter_map(|m| rest.find(m))
+            .min()
+            .unwrap_or(rest.len());
+        let mut inner = rest[..end].trim_end();
+        if let Some(pos) = inner.rfind("</div>") {
+            if inner[pos + 6..].trim().is_empty() {
+                inner = inner[..pos].trim_end();
+            }
+        }
+        if rest[end..].starts_with("<div id=\"footnotes\">") {
+            let fn_block = &rest[end..];
+            let fn_end = ["<div id=\"footer\">", "</body>"]
+                .iter()
+                .filter_map(|m| fn_block.find(m))
+                .min()
+                .unwrap_or(fn_block.len());
+            return format!("{inner}\n{}", &fn_block[..fn_end]);
+        }
+        return inner.to_string();
+    }
+    let body = Regex::new(r"(?s)<body[^>]*>(.*?)</body>").unwrap();
+    body.captures(raw).map(|c| c[1].to_string()).unwrap_or_else(|| raw.to_string())
+}
+
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 const SITE_CSS: &str = r#"
-body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 760px; margin: 0 auto; padding: 1.5rem; line-height: 1.65; color: #1f2328; }
-nav ol { padding-left: 1.5rem; }
-.book { padding: 1rem 0; }
-.pager { display: flex; justify-content: center; gap: .5rem; margin: 1rem 0; color: #59636e; }
-a { color: #0969da; text-decoration: none; }
-a:hover { text-decoration: underline; }
-pre { background: #f6f8fa; padding: 1rem; overflow-x: auto; border-radius: 6px; }
-@media (prefers-color-scheme: dark) {
-  body { background: #0d1117; color: #e6edf3; }
-  a { color: #4493f8; }
-  pre { background: #161b22; }
+:root {
+  --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --link: #0969da;
+  --border: #d1d9e0; --sidebar-bg: #f6f8fa; --code-bg: #f6f8fa; --active-bg: #ddf4ff;
 }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --link: #4493f8;
+    --border: #3d444d; --sidebar-bg: #151b23; --code-bg: #151b23; --active-bg: #1f2d3d;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif; background: var(--bg); color: var(--fg); line-height: 1.65; }
+.sidebar { position: fixed; inset: 0 auto 0 0; width: 290px; background: var(--sidebar-bg); border-right: 1px solid var(--border); overflow-y: auto; padding: 1.25rem 0.9rem 2rem; z-index: 20; transition: transform .2s ease; }
+.sidebar-title { display: block; font-weight: 700; font-size: 1.05rem; line-height: 1.35; color: var(--fg); text-decoration: none; margin: 0 .5rem 1rem; }
+.sidebar ol { list-style: none; margin: 0; padding: 0; }
+.sidebar a:not(.sidebar-title) { display: block; padding: .35rem .6rem; border-radius: 6px; color: var(--fg); font-size: .92rem; line-height: 1.4; text-decoration: none; }
+.sidebar a:not(.sidebar-title):hover { background: var(--active-bg); }
+.sidebar a[aria-current="page"] { background: var(--active-bg); color: var(--link) !important; font-weight: 600; }
+.content-wrap { margin-left: 290px; min-height: 100vh; }
+.book { max-width: 820px; margin: 0 auto; padding: 1.5rem 2rem 3rem; }
+.menu-btn { display: none; position: fixed; top: .75rem; left: .75rem; z-index: 30; border: 1px solid var(--border); background: var(--sidebar-bg); color: var(--fg); border-radius: 6px; width: 2.2rem; height: 2.2rem; font-size: 1.15rem; cursor: pointer; }
+.overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 15; }
+.pager { display: grid; grid-template-columns: 1fr auto 1fr; gap: .6rem; align-items: stretch; margin: 0 0 1.5rem; }
+.pager a { display: flex; flex-direction: column; justify-content: center; padding: .5rem .75rem; border: 1px solid var(--border); border-radius: 8px; background: var(--sidebar-bg); color: var(--fg); text-decoration: none; line-height: 1.3; min-width: 0; }
+.pager a:hover { border-color: var(--link); text-decoration: none; }
+.pager a.next { text-align: right; align-items: flex-end; }
+.pager a.toc { align-items: center; justify-content: center; white-space: nowrap; font-size: .88rem; }
+.pager .dir { font-size: .74rem; color: var(--muted); }
+.pager .ch { font-size: .85rem; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.pager .disabled { visibility: hidden; }
+.book > .pager:last-child { margin: 2rem 0 0; }
+.book h1, .book h2, .book h3, .book h4, .book h5 { line-height: 1.3; margin-top: 1.6em; margin-bottom: .6em; }
+.book > h2:first-child { margin-top: 0; font-size: 1.9rem; }
+.book p, .book li { font-size: 1.02rem; }
+.book a { color: var(--link); text-decoration: none; }
+.book a:hover { text-decoration: underline; }
+.book pre { background: var(--code-bg); border: 1px solid var(--border); padding: 1rem; overflow-x: auto; border-radius: 8px; font-size: .9rem; line-height: 1.5; }
+.book code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code-bg); padding: .12em .35em; border-radius: 4px; font-size: .92em; }
+.book pre code { background: none; padding: 0; }
+.book img { max-width: 100%; height: auto; }
+.book table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; margin: 1rem 0; }
+.book th, .book td { border: 1px solid var(--border); padding: .45rem .65rem; text-align: left; }
+.book th { background: var(--sidebar-bg); }
+.book .admonitionblock > table { border: 0; background: var(--sidebar-bg); border-left: 4px solid var(--link); }
+.book .admonitionblock td.icon, .book .admonitionblock td.content { border: 0; }
+.book .sidebarblock, .book .exampleblock { border: 1px solid var(--border); background: var(--sidebar-bg); border-radius: 8px; padding: 1rem 1.25rem; margin: 1.25rem 0; }
+.book .title { font-weight: 600; margin-bottom: .4rem; }
+.book caption, .book .caption { font-size: .88rem; color: var(--muted); text-align: left; padding: .4rem 0; caption-side: bottom; }
+.book .footnote { font-size: .9rem; color: var(--muted); }
+.book #footnotes hr { border: 0; border-top: 1px solid var(--border); margin: 2rem 0 1rem; }
+.toc-page { display: grid; gap: .5rem; }
+.toc-card { display: block; padding: .8rem 1rem; border: 1px solid var(--border); border-radius: 8px; background: var(--sidebar-bg); color: var(--fg); font-weight: 500; text-decoration: none; }
+.toc-card:hover { border-color: var(--link); text-decoration: none; }
+@media (max-width: 900px) {
+  .sidebar { transform: translateX(-100%); padding-top: 3.5rem; }
+  body.nav-open .sidebar { transform: translateX(0); }
+  body.nav-open .overlay { display: block; }
+  .content-wrap { margin-left: 0; }
+  .menu-btn { display: inline-flex; align-items: center; justify-content: center; }
+  .book { padding: 3.5rem 1.1rem 2rem; }
+  .pager .ch { display: none; }
+  .pager { grid-template-columns: 1fr auto 1fr; }
+}
+"#;
+
+const SITE_JS: &str = r#"
+(function(){
+  var b=document.getElementById('menu-btn'),o=document.getElementById('overlay');
+  if(b)b.onclick=function(){var open=document.body.classList.toggle('nav-open');b.setAttribute('aria-expanded',open?'true':'false');};
+  if(o)o.onclick=function(){document.body.classList.remove('nav-open');if(b)b.setAttribute('aria-expanded','false');};
+  var cur=document.querySelector('.sidebar a[aria-current="page"]');
+  if(cur)cur.scrollIntoView({block:'center'});
+  document.addEventListener('keydown',function(e){
+    if(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return;
+    var t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable))return;
+    if(e.key==='ArrowLeft'&&window.__prev)location.href=window.__prev;
+    if(e.key==='ArrowRight'&&window.__next)location.href=window.__next;
+  });
+})();
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_content_and_footnotes_from_classed_body() {
+        let raw = r#"<html><head><style>body{color:red}</style></head><body class="article">
+<div id="header"></div>
+<div id="content"><div class="sect1"><div class="sidebarblock"><div class="content">x</div></div><p>Hello</p></div></div>
+<div id="footnotes"><div class="footnote">fn</div></div>
+<div id="footer"><div id="footer-text">Last updated</div></div>
+</body></html>"#;
+        let body = extract_adoc_body(raw);
+        assert!(body.contains("<p>Hello</p>"));
+        assert!(body.contains("<div id=\"footnotes\">"));
+        assert!(!body.contains("Last updated"));
+        assert!(!body.contains("color:red"));
+        assert_eq!(body.matches("<div").count(), body.matches("</div>").count());
+    }
+
+    #[test]
+    fn resolves_bare_xref_labels_from_headings_and_captions() {
+        let raw = r#"<h2 id="mining">Майнинг и консенсус</h2>
+<table id="recovery_code_sample"><caption>Примеры кодов восстановления</caption><tr><td>x</td></tr></table>"#;
+        let mut labels = std::collections::HashMap::new();
+        collect_anchor_labels(raw, &mut labels);
+        let mut anchor_pages = std::collections::HashMap::new();
+        anchor_pages.insert("mining".to_string(), "ch12_mining.html".to_string());
+        let page = r##"<a href="#mining">[mining]</a> · <a href="#recovery_code_sample">[recovery_code_sample]</a> · <a href="#mining">Добыча</a> · <a href="#_footnotedef_1">1</a><div id="_footnotedef_1"></div>"##;
+        let fixed = fix_xrefs(page, &labels, &anchor_pages);
+        assert!(fixed.contains(r##"<a href="ch12_mining.html#mining">Майнинг и консенсус</a>"##));
+        assert!(fixed.contains(r##"<a href="#recovery_code_sample">Примеры кодов восстановления</a>"##));
+        assert!(fixed.contains(r##"<a href="ch12_mining.html#mining">Добыча</a>"##));
+        assert!(fixed.contains(r##"<a href="#_footnotedef_1">1</a>"##));
+    }
 
     #[test]
     fn asciidoc_speech_cleans_markup() {
