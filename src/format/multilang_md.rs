@@ -145,15 +145,23 @@ fn strip_inline_math(text: &str) -> String {
     spaces.replace_all(&out, " ").into_owned()
 }
 
-const MATHJAX_CONFIG: &str = r#"<script type="text/x-mathjax-config">
-MathJax.Hub.Config({
-  tex2jax: {
-    inlineMath: [['$', '$'], ['\\(', '\\)']],
-    displayMath: [['$$', '$$'], ['\\[', '\\]']],
+const MATHJAX_V3_HEAD: &str = r#"<script>
+window.MathJax = {
+  tex: {
+    inlineMath: [['\\(', '\\)']],
+    displayMath: [['\\[', '\\]']],
     processEscapes: true
+  },
+  svg: { fontCache: 'local' },
+  options: {
+    skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
   }
-});
+};
 </script>
+<style>
+mjx-container { color: inherit; }
+</style>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
 "#;
 
 #[derive(Clone, Debug)]
@@ -475,11 +483,16 @@ fn restore_math_html(
             }
             html = rebuilt;
         }
-        if !html.contains("text/x-mathjax-config") {
-            if let Some(pos) = html.find("<!-- MathJax -->").or_else(|| html.find("</head>")) {
-                let mut updated = String::with_capacity(html.len() + MATHJAX_CONFIG.len());
+        if !html.contains(r#"id="MathJax-script""#) {
+            let mj2_re = Regex::new(
+                r#"(?s)\s*(?:<!-- MathJax -->)?\s*<script[^>]*cdnjs\.cloudflare\.com/ajax/libs/mathjax/2[^>]*></script>"#,
+            )
+            .unwrap();
+            html = mj2_re.replace(&html, "").into_owned();
+            if let Some(pos) = html.find("</head>") {
+                let mut updated = String::with_capacity(html.len() + MATHJAX_V3_HEAD.len());
                 updated.push_str(&html[..pos]);
-                updated.push_str(MATHJAX_CONFIG);
+                updated.push_str(MATHJAX_V3_HEAD);
                 updated.push_str(&html[pos..]);
                 html = updated;
             }
@@ -870,6 +883,30 @@ mod tests {
         assert!(toks.contains(&"$$\n\\sum_{i=1}^n a_i\n$$".to_string()));
         assert!(!toks.iter().any(|t| t.contains("$5 and")));
         assert!(crate::translator::validate(&fmt, text, "Стоит $5 и $10 за $\\mathbb{G}_1$ и:\n$$\n\\sum_{i=1}^n a_i\n$$"));
+    }
+
+    #[test]
+    fn swaps_legacy_mathjax_for_svg_renderer() {
+        let dir = std::env::temp_dir().join(format!("bb-mlmd-mj3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.html"),
+            "<html><head>\n        <!-- MathJax -->\n        <script async src=\"https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.1/MathJax.js?config=TeX-AMS-MML_HTMLorMML\"></script>\n</head><body><p>BOOKBABELMATH0BOOKBABEL</p></body></html>",
+        )
+        .unwrap();
+        let mut spans = std::collections::HashMap::new();
+        spans.insert(
+            "demo".to_string(),
+            vec![MathSpan { tex: "x_1".into(), is_display: false }],
+        );
+        restore_math_html(&dir, &spans, &std::collections::HashMap::new()).unwrap();
+        let html = std::fs::read_to_string(dir.join("demo.html")).unwrap();
+        assert!(!html.contains("cdnjs.cloudflare.com"));
+        assert!(html.contains("mathjax@3/es5/tex-svg.js"));
+        assert!(html.contains("<span class=\"math\">\\(x_1\\)</span>"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
