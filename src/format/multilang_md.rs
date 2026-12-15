@@ -145,23 +145,28 @@ fn strip_inline_math(text: &str) -> String {
     spaces.replace_all(&out, " ").into_owned()
 }
 
-const MATHJAX_V3_HEAD: &str = r#"<script>
-window.MathJax = {
-  tex: {
-    inlineMath: [['\\(', '\\)']],
-    displayMath: [['\\[', '\\]']],
-    processEscapes: true
-  },
-  svg: { fontCache: 'local' },
-  options: {
-    skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
-  }
-};
-</script>
+const KATEX_HEAD: &str = r#"<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css">
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/fonts/KaTeX_Main-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/fonts/KaTeX_Math-Italic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/fonts/KaTeX_Main-Bold.woff2" as="font" type="font/woff2" crossorigin>
 <style>
-mjx-container { color: inherit; }
+span.math:not(.katex-rendered) { visibility: hidden; }
+.katex-display { margin: 0.8em 0; overflow-x: auto; overflow-y: hidden; }
 </style>
-<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+"#;
+
+const KATEX_TAIL: &str = r#"<script src="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js"></script>
+<script>
+(function () {
+  document.querySelectorAll('span.math').forEach(function (el) {
+    var raw = el.textContent;
+    var display = raw.slice(0, 2) === '\\[';
+    var tex = raw.slice(2, -2);
+    katex.render(tex, el, { displayMode: display, throwOnError: false, strict: false });
+    el.classList.add('katex-rendered');
+  });
+})();
+</script>
 "#;
 
 #[derive(Clone, Debug)]
@@ -277,6 +282,14 @@ pub fn mask_math(md: &str) -> (String, Vec<MathSpan>) {
                 let l = lines[j];
                 let close_prefix = blockquote_prefix(l);
                 let close_rest = &l[close_prefix.len()..];
+                let trimmed_start = close_rest.trim_start();
+                if let Some(after_close) = trimmed_start.strip_prefix("$$") {
+                    if !tex.trim().is_empty() {
+                        suffix = after_close.to_string();
+                        closed = true;
+                        break;
+                    }
+                }
                 let t = close_rest.trim_end();
                 if let Some(head) = t.strip_suffix("$$") {
                     if !head.trim().is_empty() {
@@ -297,7 +310,8 @@ pub fn mask_math(md: &str) -> (String, Vec<MathSpan>) {
                     tex: tex.trim_matches('\n').to_string(),
                     is_display: true,
                 });
-                out.push_str(&format!("{prefix}{}{indent}{token}{suffix}", bq_space(prefix)));
+                let masked_suffix = mask_inline_line(&[suffix.as_str()], 0, &mut spans).0;
+                out.push_str(&format!("{prefix}{}{indent}{token}{masked_suffix}", bq_space(prefix)));
                 if j + 1 < lines.len() {
                     out.push('\n');
                 }
@@ -483,16 +497,23 @@ fn restore_math_html(
             }
             html = rebuilt;
         }
-        if !html.contains(r#"id="MathJax-script""#) {
-            let mj2_re = Regex::new(
-                r#"(?s)\s*(?:<!-- MathJax -->)?\s*<script[^>]*cdnjs\.cloudflare\.com/ajax/libs/mathjax/2[^>]*></script>"#,
+        if !html.contains("katex.min.js") {
+            let legacy_re = Regex::new(
+                r#"(?s)\s*(?:<!-- MathJax -->)?\s*<script[^>]*cdnjs\.cloudflare\.com/ajax/libs/mathjax/2[^>]*></script>|<script>window\.MathJax\s*=\s*\{.*?</script>\s*<style>\s*mjx-container[^<]*</style>\s*<script id="MathJax-script"[^>]*></script>"#,
             )
             .unwrap();
-            html = mj2_re.replace(&html, "").into_owned();
+            html = legacy_re.replace_all(&html, "").into_owned();
             if let Some(pos) = html.find("</head>") {
-                let mut updated = String::with_capacity(html.len() + MATHJAX_V3_HEAD.len());
+                let mut updated = String::with_capacity(html.len() + KATEX_HEAD.len() + KATEX_TAIL.len());
                 updated.push_str(&html[..pos]);
-                updated.push_str(MATHJAX_V3_HEAD);
+                updated.push_str(KATEX_HEAD);
+                updated.push_str(&html[pos..]);
+                html = updated;
+            }
+            if let Some(pos) = html.rfind("</body>") {
+                let mut updated = String::with_capacity(html.len() + KATEX_TAIL.len());
+                updated.push_str(&html[..pos]);
+                updated.push_str(KATEX_TAIL);
                 updated.push_str(&html[pos..]);
                 html = updated;
             }
@@ -865,6 +886,21 @@ mod tests {
     }
 
     #[test]
+    fn closes_display_math_at_line_start_with_trailing_prose() {
+        let md = "  - Solutions:\n    $$\\{(0,1),\\,(0,2)\\},\n    $$ for a total of $4$ solutions, matching $p+1=4$.";
+        let (masked, spans) = mask_math(md);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].tex, "\\{(0,1),\\,(0,2)\\},");
+        assert!(spans[0].is_display);
+        assert_eq!(spans[1].tex, "4");
+        assert_eq!(spans[2].tex, "p+1=4");
+        assert_eq!(
+            masked,
+            "  - Solutions:\n    BOOKBABELMATH0BOOKBABEL for a total of BOOKBABELMATH1BOOKBABEL solutions, matching BOOKBABELMATH2BOOKBABEL."
+        );
+    }
+
+    #[test]
     fn masks_blockquoted_display_math() {
         let md = ">$$  \\langle4\\rangle = \\{4, 16\\}\n>$$";
         let (masked, spans) = mask_math(md);
@@ -886,8 +922,8 @@ mod tests {
     }
 
     #[test]
-    fn swaps_legacy_mathjax_for_svg_renderer() {
-        let dir = std::env::temp_dir().join(format!("bb-mlmd-mj3-{}", std::process::id()));
+    fn swaps_legacy_mathjax_for_katex() {
+        let dir = std::env::temp_dir().join(format!("bb-mlmd-katex-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -903,7 +939,8 @@ mod tests {
         restore_math_html(&dir, &spans, &std::collections::HashMap::new()).unwrap();
         let html = std::fs::read_to_string(dir.join("demo.html")).unwrap();
         assert!(!html.contains("cdnjs.cloudflare.com"));
-        assert!(html.contains("mathjax@3/es5/tex-svg.js"));
+        assert!(html.contains("katex.min.css"));
+        assert!(html.contains("katex.min.js"));
         assert!(html.contains("<span class=\"math\">\\(x_1\\)</span>"));
 
         let _ = std::fs::remove_dir_all(&dir);
