@@ -48,7 +48,8 @@ impl BookFormat for Mdbook {
                 ("MDBOOK_BOOK__PO_DIR", &po_str),
                 ("MDBOOK_OUTPUT__HTML__SITE_URL", &site_url),
             ],
-        )
+        )?;
+        polish_font_loading(&abs_out)
     }
 
     fn speech_block(&self, msgid: &str) -> SpeechBlock {
@@ -109,6 +110,59 @@ pub fn to_speech(md: &str) -> String {
     nl.replace_all(&s, "\n\n").trim().to_string()
 }
 
+pub(crate) fn polish_font_loading(out: &Path) -> Result<(), String> {
+    let fonts_css = out.join("fonts/fonts.css");
+    let Ok(css) = std::fs::read_to_string(&fonts_css) else {
+        return Ok(());
+    };
+
+    let mut preloads = Vec::new();
+    let url_re = Regex::new(r"url\('([^']*open-sans[^']*(?:regular|700)\.woff2)'\)").unwrap();
+    for cap in url_re.captures_iter(&css) {
+        let name = &cap[1];
+        if out.join("fonts").join(name).is_file() && !preloads.contains(&name.to_string()) {
+            preloads.push(name.to_string());
+        }
+    }
+    preloads.sort();
+
+    if !css.contains("font-display") {
+        let block_re = Regex::new(r"(?s)(@font-face\s*\{[^}]*?)(\s*\})").unwrap();
+        let patched = block_re.replace_all(&css, "$1\n  font-display: block;$2");
+        std::fs::write(&fonts_css, patched.as_bytes()).map_err(|e| e.to_string())?;
+    }
+
+    if preloads.is_empty() {
+        return Ok(());
+    }
+    let rd = std::fs::read_dir(out).map_err(|e| e.to_string())?;
+    for entry in rd {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("html") {
+            continue;
+        }
+        let html = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        if html.contains(r#"rel="preload""#) {
+            continue;
+        }
+        let links: String = preloads
+            .iter()
+            .map(|name| {
+                format!(
+                    "        <link rel=\"preload\" href=\"fonts/{name}\" as=\"font\" type=\"font/woff2\" crossorigin>\n"
+                )
+            })
+            .collect();
+        let updated = if let Some(pos) = html.find("</head>") {
+            format!("{}{}{}", &html[..pos], links, &html[pos..])
+        } else {
+            continue;
+        };
+        std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn absolutize(p: &Path) -> PathBuf {
     if p.is_absolute() {
         return p.to_path_buf();
@@ -141,6 +195,39 @@ mod tests {
         assert!(!s.contains("https"));
         assert!(!s.contains("{name}"));
         assert!(s.contains("bold"));
+    }
+
+    #[test]
+    fn prevents_fout_with_block_display_and_preload() {
+        let dir = std::env::temp_dir().join(format!("bb-mdbook-fonts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        std::fs::write(
+            dir.join("fonts/fonts.css"),
+            "@font-face {\n  font-family: 'Open Sans';\n  src: url('open-sans-v17-all-charsets-regular.woff2') format('woff2');\n}\n\
+             @font-face {\n  font-family: 'Open Sans';\n  font-weight: 700;\n  src: url('open-sans-v17-all-charsets-700.woff2') format('woff2');\n}\n\
+             @font-face {\n  font-family: 'Source Code Pro';\n  src: url('source-code-pro-v11-all-charsets-500.woff2') format('woff2');\n}\n",
+        )
+        .unwrap();
+        for name in [
+            "open-sans-v17-all-charsets-regular.woff2",
+            "open-sans-v17-all-charsets-700.woff2",
+        ] {
+            std::fs::write(dir.join("fonts").join(name), b"font").unwrap();
+        }
+        std::fs::write(dir.join("index.html"), "<html><head>\n</head><body></body></html>").unwrap();
+
+        polish_font_loading(&dir).unwrap();
+        polish_font_loading(&dir).unwrap();
+
+        let css = std::fs::read_to_string(dir.join("fonts/fonts.css")).unwrap();
+        assert_eq!(css.matches("font-display: block;").count(), 3);
+        let html = std::fs::read_to_string(dir.join("index.html")).unwrap();
+        assert_eq!(html.matches(r#"rel="preload""#).count(), 2);
+        assert_eq!(html.matches("crossorigin").count(), 2);
+        assert!(!html.contains("source-code-pro"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
