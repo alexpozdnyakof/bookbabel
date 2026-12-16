@@ -44,10 +44,25 @@ impl BookFormat for MultilangMd {
 
     fn extract(&self, src: &Path, out_pot: &Path) -> Result<(), String> {
         let po_dir = out_pot.parent().unwrap_or_else(|| Path::new("po"));
-        let (staging, _, _) = prepare_staging(src, "en", po_dir)?;
+        let (staging, _, _, descriptions) = prepare_staging(src, "en", po_dir)?;
         let res = Mdbook.extract(&staging, out_pot);
         let _ = std::fs::remove_dir_all(&staging);
-        res
+        res?;
+        if !descriptions.is_empty() {
+            let text = std::fs::read_to_string(out_pot).map_err(|e| e.to_string())?;
+            let mut cat = crate::po::parse(&text)?;
+            for (slug, (raw_msgid, _)) in &descriptions {
+                if !cat.entries.iter().any(|e| &e.msgid == raw_msgid) {
+                    cat.entries.push(crate::po::Entry {
+                        comments: vec![format!("#: src/{slug}.md")],
+                        msgid: raw_msgid.clone(),
+                        msgstr: String::new(),
+                    });
+                }
+            }
+            std::fs::write(out_pot, crate::po::save(&cat)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     fn render(&self, src: &Path, po_dir: &Path, lang: &str, out: &Path) -> Result<(), String> {
@@ -55,10 +70,11 @@ impl BookFormat for MultilangMd {
         if !po_file.exists() {
             return Err(format!("missing catalog {}", po_file.display()));
         }
-        let (staging, chapters, spans) = prepare_staging(src, lang, po_dir)?;
+        let (staging, chapters, spans, descriptions) = prepare_staging(src, lang, po_dir)?;
         let mut res = Mdbook.render(&staging, po_dir, lang, out);
         if res.is_ok() {
             let mut title_aliases = std::collections::HashMap::new();
+            let mut meta_descriptions = std::collections::HashMap::new();
             if let Ok(cat) = crate::po::parse(&std::fs::read_to_string(&po_file).map_err(|e| e.to_string())?) {
                 for ch in &chapters {
                     title_aliases.insert(ch.title.clone(), ch.slug.clone());
@@ -66,8 +82,17 @@ impl BookFormat for MultilangMd {
                         title_aliases.insert(entry.msgstr.clone(), ch.slug.clone());
                     }
                 }
+                for (slug, (raw_msgid, fallback)) in &descriptions {
+                    let translated = cat
+                        .entries
+                        .iter()
+                        .find(|e| &e.msgid == raw_msgid && !e.msgstr.trim().is_empty() && &e.msgstr != raw_msgid)
+                        .map(|e| e.msgstr.clone())
+                        .unwrap_or_else(|| fallback.clone());
+                    meta_descriptions.insert(slug.clone(), translated);
+                }
             }
-            res = restore_math_html(out, &spans, &title_aliases);
+            res = restore_math_html(out, &spans, &title_aliases, &meta_descriptions);
         }
         let _ = std::fs::remove_dir_all(&staging);
         res
@@ -463,11 +488,13 @@ fn restore_math_html(
     out: &Path,
     spans_by_chapter: &std::collections::HashMap<String, Vec<MathSpan>>,
     title_aliases: &std::collections::HashMap<String, String>,
+    meta_descriptions: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     let rd = std::fs::read_dir(out).map_err(|e| e.to_string())?;
     let token_re = Regex::new(r"BOOKBABELMATH(\d+)BOOKBABEL").unwrap();
     let page_break = r#"<div style="break-before: page; page-break-before: always;"></div>"#;
     let h1_re = Regex::new(r"(?s)<h1[^>]*>(.*?)</h1>").unwrap();
+    let meta_re = Regex::new(r#"<meta\s+name="description"[^>]*>"#).unwrap();
 
     for entry in rd {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -516,6 +543,18 @@ fn restore_math_html(
                 updated.push_str(KATEX_TAIL);
                 updated.push_str(&html[pos..]);
                 html = updated;
+            }
+        }
+        if let Some(desc) = meta_descriptions.get(stem) {
+            html = meta_re.replace(&html, "").into_owned();
+            let escaped = desc
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let tag = format!("<meta name=\"description\" content=\"{escaped}\">");
+            if let Some(pos) = html.find("</head>") {
+                html.insert_str(pos, &tag);
             }
         }
         std::fs::write(&path, html).map_err(|e| e.to_string())?;
@@ -580,11 +619,59 @@ pub fn discover(src: &Path, lang: &str) -> Result<Vec<ChapterSpec>, String> {
     Ok(chapters)
 }
 
+type FrontmatterMap = std::collections::HashMap<String, (String, String)>;
+
+fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
+    let after_open = if let Some(r) = raw.strip_prefix("---\r\n") {
+        r
+    } else if let Some(r) = raw.strip_prefix("---\n") {
+        r
+    } else {
+        return (None, raw);
+    };
+    for marker in ["\n---\n", "\n---\r\n", "\n...\n", "\n...\r\n"] {
+        if let Some(pos) = after_open.find(marker) {
+            return (Some(&after_open[..pos]), &after_open[pos + marker.len()..]);
+        }
+    }
+    (None, raw)
+}
+
+fn parse_frontmatter_description(fm: &str) -> Option<(String, String)> {
+    for line in fm.lines() {
+        let l = line.trim();
+        if let Some(val) = l.strip_prefix("description:") {
+            let v = val.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let clean = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(v)
+                .to_string();
+            if !clean.is_empty() {
+                return Some((format!("description: {v}"), clean));
+            }
+        }
+    }
+    None
+}
+
 fn prepare_staging(
     src: &Path,
     lang: &str,
     po_dir: &Path,
-) -> Result<(PathBuf, Vec<ChapterSpec>, std::collections::HashMap<String, Vec<MathSpan>>), String> {
+) -> Result<
+    (
+        PathBuf,
+        Vec<ChapterSpec>,
+        std::collections::HashMap<String, Vec<MathSpan>>,
+        FrontmatterMap,
+    ),
+    String,
+> {
     let chapters = discover(src, lang)?;
     let staging = std::env::temp_dir().join(format!("bookbabel-mlmd-{}-{lang}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
@@ -605,6 +692,7 @@ fn prepare_staging(
     let mut summary = String::from("# Summary\n\n[About this edition](README.md)\n");
     let mut current_section: Option<&str> = None;
     let mut spans_by_chapter = std::collections::HashMap::new();
+    let mut descriptions = FrontmatterMap::new();
     for ch in &chapters {
         if current_section != Some(ch.section.as_str()) {
             current_section = Some(&ch.section);
@@ -612,8 +700,12 @@ fn prepare_staging(
         }
         summary.push_str(&format!("- [{}]({}.md)\n", ch.title, ch.slug));
         let raw = std::fs::read_to_string(&ch.source).map_err(|e| e.to_string())?;
+        let (frontmatter, body) = split_frontmatter(&raw);
+        if let Some((raw_msgid, clean)) = frontmatter.and_then(parse_frontmatter_description) {
+            descriptions.insert(ch.slug.clone(), (raw_msgid, clean));
+        }
         let media_re = Regex::new(r"\]\((?:\./)?media/").unwrap();
-        let rewritten = media_re.replace_all(&raw, format!("](media/{}/", ch.slug));
+        let rewritten = media_re.replace_all(body, format!("](media/{}/", ch.slug));
         let (masked, spans) = mask_math(&rewritten);
         spans_by_chapter.insert(ch.slug.clone(), spans);
         std::fs::write(src_dir.join(format!("{}.md", ch.slug)), masked)
@@ -629,7 +721,7 @@ fn prepare_staging(
     );
     std::fs::write(src_dir.join("README.md"), readme).map_err(|e| e.to_string())?;
 
-    Ok((staging, chapters, spans_by_chapter))
+    Ok((staging, chapters, spans_by_chapter, descriptions))
 }
 
 fn order_by_toc(toc: &str, chapters: &mut [ChapterSpec]) {
@@ -936,14 +1028,27 @@ mod tests {
             "demo".to_string(),
             vec![MathSpan { tex: "x_1".into(), is_display: false }],
         );
-        restore_math_html(&dir, &spans, &std::collections::HashMap::new()).unwrap();
+        let mut descriptions = std::collections::HashMap::new();
+        descriptions.insert("demo".to_string(), "Пример \"описания\"".to_string());
+        restore_math_html(&dir, &spans, &std::collections::HashMap::new(), &descriptions).unwrap();
         let html = std::fs::read_to_string(dir.join("demo.html")).unwrap();
         assert!(!html.contains("cdnjs.cloudflare.com"));
         assert!(html.contains("katex.min.css"));
         assert!(html.contains("katex.min.js"));
         assert!(html.contains("<span class=\"math\">\\(x_1\\)</span>"));
+        assert!(html.contains("<meta name=\"description\" content=\"Пример &quot;описания&quot;\">"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_yaml_frontmatter_description() {
+        let raw = "---\ndescription: \"What are roots of unity?\"\n---\n# Roots of Unity\n\nBody.";
+        let (fm, body) = split_frontmatter(raw);
+        assert_eq!(body, "# Roots of Unity\n\nBody.");
+        let (msgid, clean) = parse_frontmatter_description(fm.unwrap()).unwrap();
+        assert_eq!(msgid, "description: \"What are roots of unity?\"");
+        assert_eq!(clean, "What are roots of unity?");
     }
 
     #[test]
