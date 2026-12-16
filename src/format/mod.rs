@@ -162,8 +162,9 @@ pub fn find_adoc(src: &Path) -> Result<Vec<PathBuf>, String> {
                         ordered.push(files.remove(pos));
                     }
                 }
-                ordered.extend(files);
-                return Ok(ordered);
+                if !ordered.is_empty() {
+                    return Ok(ordered);
+                }
             }
         }
     }
@@ -247,7 +248,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bb-adoc-atlas-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["01_intro.asciidoc", "02_channels.asciidoc", "appendix.asciidoc"] {
+        for name in ["01_intro.asciidoc", "02_channels.asciidoc", "appendix.asciidoc", "included_snippet.asciidoc"] {
             std::fs::write(dir.join(name), "").unwrap();
         }
         std::fs::write(

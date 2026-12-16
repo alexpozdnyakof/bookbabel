@@ -112,6 +112,7 @@ impl BookFormat for Asciidoc {
                 "asciidoctor",
                 &[
                     "-a", "icons=font",
+                    "-a", "doctype=book",
                     "-o", &html_path.to_string_lossy(),
                     &adoc_path.to_string_lossy(),
                 ],
@@ -342,8 +343,12 @@ fn chapter_title(adoc_path: &Path) -> Option<String> {
 }
 
 fn clean_inline_adoc(s: &str) -> String {
+    let pass = Regex::new(r"pass:\[([^\]]*)\]").unwrap();
+    let s = pass.replace_all(s, "$1");
+    let tags = Regex::new(r"<[^>]+>").unwrap();
+    let s = tags.replace_all(&s, "");
     let role = Regex::new(r"\[[^\]]*\]#([^#]+)#").unwrap();
-    let s = role.replace_all(s, "$1");
+    let s = role.replace_all(&s, "$1");
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c != '*' && c != '_' && c != '`' {
