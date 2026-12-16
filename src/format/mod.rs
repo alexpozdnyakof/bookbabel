@@ -124,9 +124,15 @@ pub fn find_adoc(src: &Path) -> Result<Vec<PathBuf>, String> {
     let rd = std::fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
     for entry in rd {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("adoc")
-            && path.file_name().and_then(|s| s.to_str()) != Some("book.adoc")
-        {
+        let is_adoc = matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("adoc" | "asciidoc")
+        );
+        let is_master = matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("book.adoc" | "book.asciidoc")
+        );
+        if is_adoc && !is_master {
             files.push(path);
         }
     }
@@ -134,7 +140,7 @@ pub fn find_adoc(src: &Path) -> Result<Vec<PathBuf>, String> {
 
     let master = src.join("book.adoc");
     if let Ok(content) = std::fs::read_to_string(&master) {
-        let inc_re = Regex::new(r"(?m)^include::([^\[\s]+\.adoc)\[").unwrap();
+        let inc_re = Regex::new(r"(?m)^include::([^\[\s]+\.asciidoc|[^\[\s]+\.adoc)\[").unwrap();
         let mut ordered = Vec::new();
         for cap in inc_re.captures_iter(&content) {
             let name = &cap[1];
@@ -144,6 +150,22 @@ pub fn find_adoc(src: &Path) -> Result<Vec<PathBuf>, String> {
         }
         ordered.extend(files);
         return Ok(ordered);
+    }
+
+    let atlas = src.join("atlas.json");
+    if let Ok(raw) = std::fs::read_to_string(&atlas) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(list) = val.get("files").and_then(|v| v.as_array()) {
+                let mut ordered = Vec::new();
+                for item in list.iter().filter_map(|v| v.as_str()) {
+                    if let Some(pos) = files.iter().position(|p| p.file_name().map(|n| n == std::ffi::OsStr::new(item)).unwrap_or(false)) {
+                        ordered.push(files.remove(pos));
+                    }
+                }
+                ordered.extend(files);
+                return Ok(ordered);
+            }
+        }
     }
     Ok(files)
 }
@@ -218,5 +240,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let names: Vec<_> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["preface.adoc", "ch01.adoc", "appa.adoc"]);
+    }
+
+    #[test]
+    fn find_adoc_supports_asciidoc_extension_and_atlas_json_order() {
+        let dir = std::env::temp_dir().join(format!("bb-adoc-atlas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["01_intro.asciidoc", "02_channels.asciidoc", "appendix.asciidoc"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        std::fs::write(
+            dir.join("atlas.json"),
+            r#"{"files": ["cover.html", "01_intro.asciidoc", "02_channels.asciidoc", "appendix.asciidoc"]}"#,
+        )
+        .unwrap();
+        let files = find_adoc(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<_> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["01_intro.asciidoc", "02_channels.asciidoc", "appendix.asciidoc"]);
     }
 }

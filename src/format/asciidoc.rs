@@ -105,7 +105,8 @@ impl BookFormat for Asciidoc {
         let mut toc = Vec::new();
         for f in &files {
             let stem = f.file_stem().ok_or("bad stem")?.to_string_lossy();
-            let adoc_path = abs_out.join(format!("{stem}.adoc"));
+            let ext = f.extension().and_then(|s| s.to_str()).unwrap_or("adoc");
+            let adoc_path = abs_out.join(format!("{stem}.{ext}"));
             let html_path = abs_out.join(format!("{stem}.html"));
             run_cmd(
                 "asciidoctor",
@@ -359,6 +360,13 @@ fn book_title(src: &Path) -> String {
             t.lines()
                 .map(str::trim)
                 .find_map(|l| l.strip_prefix("= ").map(clean_inline_adoc))
+        })
+        .or_else(|| {
+            std::fs::read_to_string(src.join("README.md")).ok().and_then(|t| {
+                t.lines()
+                    .map(str::trim)
+                    .find_map(|l| l.strip_prefix("# ").map(|s| s.trim().to_string()))
+            })
         })
         .unwrap_or_else(|| "Book".into())
 }
