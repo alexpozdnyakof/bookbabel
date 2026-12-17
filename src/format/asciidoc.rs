@@ -64,6 +64,20 @@ impl BookFormat for Asciidoc {
             absolutize(&pot).display(),
             po_file.display()
         );
+        if let Ok(rd) = std::fs::read_dir(src) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let is_adoc = matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("adoc" | "asciidoc")
+                );
+                if is_adoc && !files.contains(&p) {
+                    if let Some(name) = p.file_name() {
+                        let _ = std::fs::copy(&p, staging.join(name));
+                    }
+                }
+            }
+        }
         for f in &files {
             let name = f.file_name().ok_or("bad filename")?.to_string_lossy();
             std::fs::copy(f, staging.join(&*name)).map_err(|e| e.to_string())?;
@@ -78,7 +92,7 @@ impl BookFormat for Asciidoc {
             let from = abs_src.join(sub);
             for base in [&staging, &abs_out] {
                 let to = base.join(sub);
-                if from.is_dir() && !to.exists() {
+                if from.is_dir() && std::fs::symlink_metadata(&to).is_err() {
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(&from, &to).map_err(|e| e.to_string())?;
                 }
@@ -103,6 +117,7 @@ impl BookFormat for Asciidoc {
         }
 
         let mut toc = Vec::new();
+        let include_path = format!("include-path={}", staging.display());
         for f in &files {
             let stem = f.file_stem().ok_or("bad stem")?.to_string_lossy();
             let ext = f.extension().and_then(|s| s.to_str()).unwrap_or("adoc");
@@ -113,6 +128,7 @@ impl BookFormat for Asciidoc {
                 &[
                     "-a", "icons=font",
                     "-a", "doctype=book",
+                    "-a", &include_path,
                     "-o", &html_path.to_string_lossy(),
                     &adoc_path.to_string_lossy(),
                 ],
@@ -473,6 +489,12 @@ fn strip_html(s: &str) -> String {
     let tags = Regex::new(r"(?s)<[^>]+>").unwrap();
     let mut out = tags.replace_all(s, "").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'");
     out = Regex::new(r"\s+").unwrap().replace_all(&out, " ").trim().to_string();
+    out
+}
+
+pub(crate) fn anchor_labels(html: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    collect_anchor_labels(html, &mut out);
     out
 }
 

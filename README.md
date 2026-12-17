@@ -46,6 +46,11 @@ for about $40 in API credits.</p>
   segment, so re-runs after edits only re-voice what changed.
 - **Idempotent, resumable**: state lives in the `.po` file. Crash-safe,
   re-runnable, and interchangeable with other gettext tools.
+- **Non-destructive restorations**: outdated passages (renamed tools, dead
+  links, old OS versions) can be refreshed in a `restorations/<lang>.toml`
+  overlay. BookBabel builds both the updated edition and the pristine
+  original side by side, linked paragraph-by-paragraph with expandable
+  explanations — without ever touching `po/<lang>.po`.
 
 ## Install
 
@@ -134,6 +139,44 @@ Glossaries live in *your book's repository*, versioned alongside the
 translations. Example files for the Ethereum domain:
 [`examples/`](examples).
 
+## Restorations (updating outdated passages)
+
+Technical books age: projects get renamed, default branches change, LTS
+releases move on. Instead of editing `.po` files (which `msgmerge`/`po4a`
+would overwrite on the next upstream sync), keep an overlay in
+`restorations/<lang>.toml`:
+
+```toml
+[[restore]]
+id = "ab2b818f199728fe" # hash of the original msgid (see below)
+reason = "c-lightning was renamed to Core Lightning (CLN) in 2021."
+source_url = "https://github.com/ElementsProject/lightning"
+date = "2026-12"
+text = '''`c-lightning` (since 2021 — Core Lightning, CLN) is a lightweight...'''
+```
+
+Find segment IDs by chapter or keyword:
+
+```sh
+bookbabel segments --po po/ru.po --chapter 04_node_client --grep "c-lightning"
+```
+
+Build both editions with mutual cross-links:
+
+```sh
+bookbabel build --src . --po-dir po --lang ru --out site/ru \
+    --restorations restorations/ru.toml
+# writes site/ru (updated) and site/original/ru (pristine), or pass --original-out
+```
+
+Changed paragraphs get a stable `id="seg-<hash>"` anchor and a native
+`<details>` footnote (works without JS) explaining why the passage was
+updated, linking to its source and jumping to the exact same paragraph in
+the counterpart edition. If upstream edits a `msgid` so its hash no longer
+matches, the build prints an orphaned-restoration warning instead of
+silently applying a stale patch. UI strings default to Russian/English and
+can be overridden under `[labels]` in the TOML file.
+
 ## Audiobooks
 
 `bookbabel voice` turns a catalog into a narrated audiobook. Chapters are
@@ -218,6 +261,13 @@ bookbabel build
   --po-dir <DIR>            directory with messages.pot and <lang>.po [default: po]
   --out <DIR>               output site directory (required)
   --format <FMT>            auto | mdbook | asciidoc [default: auto]
+  --restorations <FILE>     TOML overlay of updated passages + explanations
+  --original-out <DIR>      pristine build output [default: <out>/../original/<lang>]
+
+bookbabel segments
+  --po <FILE>               PO/POT catalog to inspect (prints segment IDs)
+  --chapter <SLUG>          only segments from this chapter, e.g. "04_node_client"
+  --grep <TEXT>             case-insensitive filter on msgid/msgstr
 
 bookbabel translate
   --po <FILE>               PO file to translate (modified in place)

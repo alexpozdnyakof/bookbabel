@@ -3,6 +3,7 @@ mod format;
 mod glossary;
 mod import;
 mod po;
+mod restoration;
 mod translator;
 mod tts;
 mod voice;
@@ -28,6 +29,8 @@ enum Cmd {
     Extract(ExtractArgs),
     /// Render a translated static site for one language
     Build(BuildArgs),
+    /// List segment IDs (for restorations/<lang>.toml) from a PO catalog
+    Segments(SegmentsArgs),
     /// Translate a PO catalog in place
     Translate(TranslateArgs),
     /// Generate glossary TOML files from a POT/PO catalog (review before use!)
@@ -85,6 +88,29 @@ struct BuildArgs {
     /// Book format: auto-detected from book.toml or *.adoc
     #[arg(long, default_value = "auto", value_name = "auto|mdbook|asciidoc")]
     format: String,
+
+    /// TOML file with text restorations (updated passages + reasons)
+    #[arg(long)]
+    restorations: Option<String>,
+
+    /// Output directory for the pristine original build (default: <out>/../original/<lang>)
+    #[arg(long)]
+    original_out: Option<String>,
+}
+
+#[derive(ClapArgs)]
+struct SegmentsArgs {
+    /// PO or POT file to inspect
+    #[arg(long)]
+    po: String,
+
+    /// Only segments from this chapter slug (e.g. "04_node_client")
+    #[arg(long)]
+    chapter: Option<String>,
+
+    /// Case-insensitive substring filter on msgid/msgstr
+    #[arg(long)]
+    grep: Option<String>,
 }
 
 #[derive(ClapArgs)]
@@ -373,21 +399,152 @@ fn run_build(args: BuildArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match fmt.render(
-        Path::new(&args.src),
-        Path::new(&args.po_dir),
-        &args.lang,
-        Path::new(&args.out),
-    ) {
-        Ok(()) => {
-            println!("rendered {} site into {} (format: {})", args.lang, args.out, fmt.name());
-            ExitCode::SUCCESS
-        }
+    let src = Path::new(&args.src);
+    let po_dir = Path::new(&args.po_dir);
+    let out = Path::new(&args.out);
+
+    let Some(rest_path) = &args.restorations else {
+        return match fmt.render(src, po_dir, &args.lang, out) {
+            Ok(()) => {
+                println!("rendered {} site into {} (format: {})", args.lang, args.out, fmt.name());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    };
+
+    let set = match restoration::RestorationSet::load(Path::new(rest_path)) {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
+        }
+    };
+    let po_path = po_dir.join(format!("{}.po", args.lang));
+    let raw = match std::fs::read_to_string(&po_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", po_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut catalog = match po::parse(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cannot parse {}: {e}", po_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (applied, warnings) = set.apply(&mut catalog);
+    for w in warnings {
+        eprintln!("  warning: {w}");
+    }
+    if applied.is_empty() {
+        eprintln!("no restorations applied — nothing to build");
+        return ExitCode::FAILURE;
+    }
+
+    let original_out = args
+        .original_out
+        .as_deref()
+        .map(|s| Path::new(s).to_path_buf())
+        .unwrap_or_else(|| {
+            out.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("original")
+                .join(&args.lang)
+        });
+
+    if let Err(e) = fmt.render(src, po_dir, &args.lang, &original_out) {
+        eprintln!("original build failed: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("bookbabel-restore-{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+        eprintln!("cannot create {}: {e}", tmp_dir.display());
+        return ExitCode::FAILURE;
+    }
+    if let Ok(rd) = std::fs::read_dir(po_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("pot") {
+                if let Some(name) = p.file_name() {
+                    let _ = std::fs::copy(&p, tmp_dir.join(name));
+                }
+            }
         }
     }
+    let tmp_po = tmp_dir.join(format!("{}.po", args.lang));
+    if let Err(e) = std::fs::write(&tmp_po, po::save(&catalog)) {
+        eprintln!("cannot write {}: {e}", tmp_po.display());
+        return ExitCode::FAILURE;
+    }
+    let render_res = fmt.render(src, &tmp_dir, &args.lang, out);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if let Err(e) = render_res {
+        eprintln!("restored build failed: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let abs_out = format::mdbook::absolutize(out);
+    let abs_orig = format::mdbook::absolutize(&original_out);
+    let n_upd = restoration::annotate_site(&abs_out, &applied, &abs_orig, &args.lang, &set.labels, false).unwrap_or(0);
+    let n_orig = restoration::annotate_site(&abs_orig, &applied, &abs_out, &args.lang, &set.labels, true).unwrap_or(0);
+    println!(
+        "rendered {} site into {} + original into {} ({} restorations, {} cross-linked)",
+        args.lang,
+        args.out,
+        original_out.display(),
+        applied.len(),
+        n_upd.min(n_orig)
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_segments(args: SegmentsArgs) -> ExitCode {
+    let text = match std::fs::read_to_string(&args.po) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", args.po);
+            return ExitCode::FAILURE;
+        }
+    };
+    let catalog = match po::parse(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cannot parse {}: {e}", args.po);
+            return ExitCode::FAILURE;
+        }
+    };
+    let needle = args.grep.as_deref().map(|s| s.to_lowercase());
+    for e in &catalog.entries {
+        if e.msgid.trim().is_empty() {
+            continue;
+        }
+        if let Some(ch) = &args.chapter {
+            let found = e.comments.iter().any(|c| c.contains(ch.as_str()));
+            if !found {
+                continue;
+            }
+        }
+        if let Some(n) = &needle {
+            if !e.msgid.to_lowercase().contains(n) && !e.msgstr.to_lowercase().contains(n) {
+                continue;
+            }
+        }
+        let loc = e
+            .comments
+            .iter()
+            .find_map(|c| c.strip_prefix("#: "))
+            .unwrap_or("");
+        let preview: String = e.msgid.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(110).collect();
+        println!("{}  {:<34} {}", restoration::segment_id(&e.msgid), loc, preview);
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_translate(mut args: TranslateArgs) -> ExitCode {
@@ -1075,6 +1232,7 @@ fn main() -> ExitCode {
     match Cli::parse().cmd {
         Cmd::Extract(args) => run_extract(args),
         Cmd::Build(args) => run_build(args),
+        Cmd::Segments(args) => run_segments(args),
         Cmd::Translate(args) => run_translate(args),
         Cmd::Glossary(args) => run_glossary(args),
         Cmd::Voice(args) => run_voice(args),
