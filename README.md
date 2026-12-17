@@ -169,10 +169,10 @@ bookbabel build --src . --po-dir po --lang ru --out site/ru \
 # writes site/ru (updated) and site/original/ru (pristine), or pass --original-out
 ```
 
-Changed paragraphs get a stable `id="seg-<hash>"` anchor and a native
-`<details>` footnote (works without JS) explaining why the passage was
-updated, linking to its source and jumping to the exact same paragraph in
-the counterpart edition. If upstream edits a `msgid` so its hash no longer
+Changed paragraphs get a stable `id="seg-<hash>"` anchor and an expanded,
+collapsible `<details>` footnote (pure HTML, zero JS) explaining why the
+passage was updated, linking to its source and jumping to the exact same
+paragraph in the counterpart edition. If upstream edits a `msgid` so its hash no longer
 matches, the build prints an orphaned-restoration warning instead of
 silently applying a stale patch. UI strings default to Russian/English and
 can be overridden under `[labels]` in the TOML file.

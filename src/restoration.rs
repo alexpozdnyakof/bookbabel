@@ -355,7 +355,7 @@ fn render_note(
     jump_label: &str,
 ) -> String {
     let mut body = format!(
-        "\n<details class=\"restore-note\" id=\"note-{id}\"><summary><span class=\"restore-mark\">↻</span> {summary}</summary><div class=\"restore-body\">",
+        "\n<details class=\"restore-note\" id=\"note-{id}\" open><summary><span class=\"restore-mark\">↻</span> {summary}</summary><div class=\"restore-body\">",
         id = r.id,
         summary = html_escape(&labels.summary),
     );
@@ -469,9 +469,6 @@ pub fn annotate_site(
             if let Some(pos) = html.find("</head>") {
                 html.insert_str(pos, &format!("<style>{RESTORE_CSS}</style>"));
             }
-            if let Some(pos) = html.rfind("</body>") {
-                html.insert_str(pos, &format!("<script>{RESTORE_JS}</script>"));
-            }
         }
 
         std::fs::write(&path, html).map_err(|e| e.to_string())?;
@@ -504,16 +501,6 @@ details.restore-note .restore-date { font-size: .74rem; opacity: .8; margin-bott
 details.restore-note .restore-links { font-size: .8rem; }
 details.restore-note .restore-sep { opacity: .5; }
 .book [id^="seg-"]:target { scroll-margin-top: 1.5rem; }
-"#;
-
-pub const RESTORE_JS: &str = r#"
-(function(){
-  if(location.hash.indexOf('#seg-')===0){
-    var id='note-'+location.hash.slice(5);
-    var d=document.getElementById(id);
-    if(d)d.open=true;
-  }
-})();
 "#;
 
 #[cfg(test)]
